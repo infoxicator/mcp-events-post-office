@@ -1,0 +1,533 @@
+import type { Happening, OfficeSnapshot, WireEntry } from '../server/office';
+import { icon, postmanMark, type Icon } from './art';
+import { paintScene, sceneMarkup, sceneEffects } from './scene';
+import './style.css';
+import './counter-details.css';
+
+export interface PostOfficeOptions {
+  room: string;
+  origin: string;
+  embedded?: boolean;
+  openLink?: (url: string) => Promise<void>;
+  toggleDisplayMode?: () => Promise<void>;
+}
+
+export interface PostOfficeView {
+  dispose(): void;
+  setDisplayMode(available: boolean, fullscreen: boolean): void;
+}
+
+const roomPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const isRoomSlug = (value: unknown): value is string =>
+  typeof value === 'string' && value.length <= 64 && roomPattern.test(value);
+
+const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[character]!));
+const timeOf = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const feedTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+const timeLabel = (time: number) => Number.isFinite(time) ? timeOf.format(time) : '—';
+const weather: { type: Happening; label: string; icon: Icon }[] = [
+  { type: 'goose', label: 'Space Goose', icon: 'goose' },
+  { type: 'rush', label: 'Mail Shuttle', icon: 'rocket' },
+  { type: 'rain', label: 'Meteor Rain', icon: 'meteor' },
+  { type: 'flicker', label: 'Power Flicker', icon: 'flicker' },
+];
+const tabs = [
+  { id: 'agent', label: 'MCP App' },
+  { id: 'fast-agent', label: 'fast-agent' },
+  { id: 'opencode', label: 'opencode' },
+  { id: 'python', label: 'Python' },
+] as const;
+const metrics = [
+  { id: 'dispatched', label: 'Dispatched' },
+  { id: 'coins', label: 'Coins' },
+  { id: 'leftWaiting', label: 'Left' },
+  { id: 'deadLettered', label: 'Airlock' },
+] as const;
+const eventChannels = ['postoffice.customer', 'sorting.timer', 'street.happening'] as const;
+const activityLabels: Record<string, string> = {
+  'postoffice.customer': 'Customer', 'sorting.timer': 'Sorting timer', 'left waiting': 'Customer left',
+  'process()': 'Sorting started', 'dispatch()': 'Dispatched', 'clear()': 'Sent to airlock',
+  'say()': 'Clerk spoke', 'events/stream': 'Stream changed', 'look()': 'Clerk on duty',
+};
+type Action = 'stand-in' | 'bell' | 'happening' | 'reset';
+
+function markup(options: PostOfficeOptions, roomUrl: string, connections: Record<typeof tabs[number]['id'], string>) {
+  const home = escapeHtml(new URL('/', options.origin).href);
+  const clerk = escapeHtml(new URL('/clerk.py', options.origin).href);
+  return `<header class="masthead">
+    <div class="brand">
+      <span class="brand-mark">${postmanMark}</span><span class="wordmark">Postman</span>
+      <span class="brand-divider" aria-hidden="true"></span><h1>Space Post Office</h1>
+    </div>
+    <div class="masthead-actions">
+      <div class="room-pill">
+        <span class="room-label">Room code:</span>
+        <code>${escapeHtml(options.room)}</code>
+        <button class="icon-button" type="button" data-copy="room" aria-label="Copy room link" title="Copy room link">${icon('copy', 15)}</button>
+        <a class="icon-button" data-open-link href="${home}" aria-label="New room" title="New room">${icon('plus', 16)}</a>
+      </div>
+      <div class="room-status" data-status="standby" role="status"><span class="status-dot"></span><span data-room-status>STANDBY</span></div>
+      ${options.embedded ? `<a class="button embedded-open" data-open-link href="${escapeHtml(roomUrl)}" target="_blank" rel="noopener noreferrer">Open${icon('arrow', 14)}</a>
+      <button class="button icon-button" data-display type="button" aria-label="Expand app" title="Expand app" hidden>${icon('expand', 17)}</button>` : ''}
+    </div>
+  </header>
+
+  <main class="dashboard">
+    <section class="counter-panel" aria-label="Live service counter">${sceneMarkup()}</section>
+
+    <aside class="ledger" aria-label="Office controls and activity">
+      <section class="side-panel controls-panel" aria-labelledby="controls-title">
+        <header class="panel-top"><h2 id="controls-title">Controls</h2>
+          <div class="stand-in-line" hidden><span data-counter-hint></span><button class="icon-button" type="button" data-action="stand-in" aria-label="Dismiss stand-in" title="Dismiss stand-in">${icon('stop', 13)}</button></div>
+        </header>
+        <button type="button" class="button button-primary" data-counter-primary disabled>Launch Stand-in</button>
+        <div class="action-buttons">
+          ${weather.map(entry => `<button type="button" class="button" data-action="happening" data-happening="${entry.type}"${entry.type === 'rain' ? ' aria-pressed="false"' : ''}>${icon(entry.icon)}<span>${entry.label}</span></button>`).join('')}
+        </div>
+      </section>
+
+      <section class="side-panel score-panel" aria-labelledby="score-title">
+        <header class="panel-top"><h2 id="score-title">Score</h2>
+          <div class="reset-buttons">
+            <button class="quiet-button" type="button" data-cancel-reset aria-label="Cancel reset" title="Cancel reset" hidden>${icon('close', 13)}</button>
+            <button class="quiet-button" type="button" data-action="reset" aria-label="Reset score" title="Reset score">${icon('reset', 15)}<span hidden>Confirm?</span></button>
+          </div>
+        </header>
+        <div class="score-grid">
+          ${metrics.map(metric => `<div class="metric" data-metric="${metric.id}"><strong data-score="${metric.id}">0</strong><span>${metric.label}</span></div>`).join('')}
+        </div>
+      </section>
+
+      <section class="side-panel feed-panel" aria-labelledby="feed-title">
+        <header class="panel-top"><h2 id="feed-title">Activity</h2></header>
+        <ol class="activity-feed" data-feed aria-live="polite" aria-relevant="additions"></ol>
+      </section>
+
+      <section class="side-panel connect-panel" aria-labelledby="connect-title">
+        <header class="panel-top"><h2 id="connect-title">Connect</h2></header>
+        <div class="connect-tabs" role="tablist" aria-label="Connect a clerk">
+          ${tabs.map((tab, index) => `<button type="button" id="connect-tab-${tab.id}" role="tab" data-tab="${tab.id}" aria-controls="connect-${tab.id}" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}">${tab.label}</button>`).join('')}
+        </div>
+        ${tabs.map((tab, index) => `<div id="connect-${tab.id}" role="tabpanel" aria-labelledby="connect-tab-${tab.id}"${index === 0 ? '' : ' hidden'}>
+          <div class="connection-box">
+            <code tabindex="0" title="${escapeHtml(connections[tab.id])}">${escapeHtml(connections[tab.id])}</code>
+            <button class="icon-button" type="button" data-copy="${tab.id}" aria-label="Copy ${tab.label} connection" title="Copy ${tab.label} connection">${icon('copy', 15)}</button>
+            ${tab.id === 'python' ? `<a class="icon-button" data-open-link href="${clerk}" download="clerk.py" aria-label="Download clerk.py" title="Download clerk.py">${icon('download', 16)}</a>` : ''}
+          </div>
+        </div>`).join('')}
+      </section>
+    </aside>
+
+    <section class="wire-panel" aria-labelledby="channels-title">
+      <div class="wire-bar">
+        <h2 id="channels-title">On the wire</h2>
+        <div class="wire-channels">
+          ${eventChannels.map(name => `<details class="event-channel" data-event-card="${name}">
+            <summary><code>${name}</code><span class="channel-dot"></span></summary>
+            <div class="channel-stats">
+              <div><span><b data-stat="streams">0</b> streams</span><span><b data-stat="pushed">0</b> pushed</span><span><b data-stat="polled">0</b> polled</span><span><b data-stat="webhooks">0</b> webhooks</span></div>
+              <span>Cursor <code data-stat="cursor">—</code></span>
+            </div>
+          </details>`).join('')}
+        </div>
+        <div class="wire-actions">
+          <button class="icon-button" type="button" data-copy="endpoint" aria-label="Copy MCP endpoint" title="Copy MCP endpoint">${icon('copy', 16)}</button>
+          <button class="quiet-button wire-toggle" type="button" data-wire-toggle aria-expanded="false" aria-controls="wire-drawer">Wire log${icon('chevron', 17)}</button>
+        </div>
+      </div>
+      <div id="wire-drawer" hidden>
+        <div class="wire-tools"><span><b data-wire-count>0</b> entries</span><label><input type="checkbox" data-show-heartbeats> Heartbeats</label></div>
+        <div class="wire-content" data-wire></div>
+      </div>
+    </section>
+  </main>
+  <div class="toast" data-toast role="status" hidden></div>`;
+}
+
+async function copyText(value: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    const field = document.createElement('textarea');
+    field.value = value;
+    field.className = 'clipboard-field';
+    const previousFocus = document.activeElement;
+    document.body.append(field);
+    field.select();
+    const copied = document.execCommand('copy');
+    field.remove();
+    if (previousFocus instanceof HTMLElement) previousFocus.focus();
+    if (!copied) throw new Error('Clipboard access is unavailable in this view.');
+  }
+}
+
+function normalizeWire(value: unknown): WireEntry[] {
+  if (Array.isArray(value)) return value as WireEntry[];
+  if (value && typeof value === 'object') {
+    const record = value as { entries?: unknown; wireLog?: unknown; log?: unknown };
+    return normalizeWire(record.entries ?? record.wireLog ?? record.log);
+  }
+  return [];
+}
+
+function readSnapshot(value: unknown) {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as { state?: unknown; snapshot?: unknown; room?: unknown; stations?: unknown; customers?: unknown };
+  if (record.state || record.snapshot) return readSnapshot(record.state ?? record.snapshot);
+  if (!isRoomSlug(record.room) || !Array.isArray(record.stations) || !Array.isArray(record.customers)) return undefined;
+  return value as OfficeSnapshot;
+}
+
+export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): PostOfficeView {
+  const roomPath = `/r/${encodeURIComponent(options.room)}`;
+  const roomUrl = new URL(roomPath, options.origin).href;
+  const endpoint = `${roomUrl}/mcp`;
+  const connections = {
+    agent: new URL('/mcp', options.origin).href,
+    'fast-agent': endpoint,
+    opencode: `opencode mcp add postoffice --url ${endpoint}`,
+    python: `uv run clerk.py ${endpoint}`,
+  };
+  root.innerHTML = markup(options, roomUrl, connections);
+
+  const get = <T extends HTMLElement = HTMLElement>(query: string) => root.querySelector<T>(query)!;
+  const set = (query: string, value: string) => {
+    const element = get(query);
+    if (element.textContent !== value) element.textContent = value;
+  };
+  const scene = root.querySelector<SVGSVGElement>('.office-scene')!;
+  const effects = sceneEffects(scene);
+  const bell = scene.querySelector<SVGGElement>('.scene-bell')!;
+  const drawer = get('#wire-drawer');
+  const wireToggle = get<HTMLButtonElement>('[data-wire-toggle]');
+  const feed = get<HTMLOListElement>('[data-feed]');
+  const actionButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-action]'));
+  const primary = get<HTMLButtonElement>('[data-counter-primary]');
+  const reset = get<HTMLButtonElement>('[data-action="reset"]');
+  const cancelReset = get<HTMLButtonElement>('[data-cancel-reset]');
+  const heartbeat = get<HTMLInputElement>('[data-show-heartbeats]');
+  const displayButton = root.querySelector<HTMLButtonElement>('[data-display]');
+  const toast = get('[data-toast]');
+  const lifetime = new AbortController();
+  const clientCopies = { room: roomUrl, endpoint, ...connections };
+  const feedItems = new Map<number, HTMLLIElement>();
+  let snapshot: OfficeSnapshot | undefined;
+  let eventCursor = 0;
+  let pushCursor = 0;
+  let wireKey: string | undefined;
+  let wireEntries: WireEntry[] = [];
+  let wireLogCursor = 0;
+  let resetArmed = false;
+  let primaryKey = '';
+  let previousStateKey = '';
+  let toastTimer = 0;
+  let resetTimer = 0;
+  let refreshTimer = 0;
+  let busy = false;
+  let latestRequest = 0;
+  let pollRequest: AbortController | undefined;
+
+  actionButtons.forEach(button => { button.disabled = true; });
+  bell.setAttribute('aria-disabled', 'true');
+  primary.disabled = true;
+
+  const notify = (message: string, error = false) => {
+    clearTimeout(toastTimer);
+    toast.textContent = message;
+    toast.dataset.error = String(error);
+    toast.hidden = false;
+    toastTimer = window.setTimeout(() => { toast.hidden = true; }, 3300);
+  };
+
+  function paintFeed(state: OfficeSnapshot) {
+    const activity = [...state.activity].sort((a, b) => b.id - a.id).slice(0, 20);
+    const activeIds = new Set(activity.map(item => item.id));
+    for (const [id, node] of feedItems) {
+      if (!activeIds.has(id)) { node.remove(); feedItems.delete(id); }
+    }
+    for (const [index, item] of activity.entries()) {
+      if (feedItems.has(item.id)) continue;
+      const label = item.label ?? activityLabels[item.chip ?? ''] ?? item.chip ?? item.text;
+      const li = document.createElement('li');
+      li.className = `feed-row feed-${item.category}`;
+      const time = Number.isFinite(item.time) ? feedTime.format(item.time) : '—';
+      li.innerHTML = `<time>${time}</time><span class="feed-chip" title="${escapeHtml(item.text)}"><i></i><span>${escapeHtml(label)}</span></span>`;
+      feed.insertBefore(li, feed.children[index] ?? null);
+      feedItems.set(item.id, li);
+    }
+  }
+
+  function paintWire(entries: WireEntry[]) {
+    wireEntries = entries;
+    const rows = entries.filter(row => heartbeat.checked || !row.quiet).sort((a, b) => b.cursor - a.cursor).slice(0, 60);
+    const key = rows.map(row => `${row.cursor}:${row.time}`).join(',');
+    if (key === wireKey) return;
+    wireKey = key;
+    set('[data-wire-count]', String(rows.length));
+    const target = get('[data-wire]');
+    const open = new Set(Array.from(target.querySelectorAll<HTMLDetailsElement>('details[open]'), row => row.dataset.wireId));
+    target.innerHTML = rows.length ? rows.map(row => {
+      const rowId = `${row.cursor}:${row.time}`;
+      const payload = JSON.stringify(row.payload ?? row, null, 2);
+      const error = (row.payload as { isError?: boolean } | undefined)?.isError === true;
+      return `<details class="wire-row" data-wire-id="${escapeHtml(rowId)}"${error ? ' data-error="true"' : ''}${open.has(rowId) ? ' open' : ''}><summary>
+        <span class="wire-direction">${escapeHtml(row.direction)}</span><code>${escapeHtml(row.method)}</code><span class="wire-summary">${escapeHtml(row.summary)}</span><time>${timeLabel(row.time)}</time>
+        </summary><pre>${escapeHtml(payload)}</pre></details>`;
+    }).join('') : '<p class="empty-message">No traffic yet</p>';
+  }
+
+  function syncControls() {
+    const expired = Boolean(snapshot && snapshot.remainingMs <= 0);
+    const available = Boolean(snapshot) && !expired && !busy;
+    actionButtons.forEach(button => { button.disabled = !available; });
+    reset.disabled = !snapshot || busy;
+    cancelReset.hidden = !resetArmed;
+    const resetLabel = resetArmed ? 'Confirm reset' : 'Reset score';
+    reset.setAttribute('aria-label', resetLabel);
+    reset.title = resetLabel;
+    reset.querySelector('span')!.hidden = !resetArmed;
+    bell.setAttribute('aria-disabled', String(!available));
+    bell.setAttribute('aria-label', snapshot?.open ? 'Ring Bell' : 'Knock knock');
+    get('[data-happening="rain"]').setAttribute('aria-pressed', String(Boolean(snapshot?.rain)));
+
+    const primaryAction = expired ? 'reset' : snapshot?.open ? 'bell' : 'stand-in';
+    const label = expired ? (resetArmed ? 'Confirm?' : 'Reset Shift')
+      : snapshot?.open ? 'Ring Bell' : snapshot?.standIn ? 'Launching…' : 'Launch Stand-in';
+    if (label !== primaryKey) {
+      primary.textContent = label;
+      primaryKey = label;
+    }
+    primary.dataset.primaryAction = primaryAction;
+    primary.disabled = !snapshot || busy || (!expired && !snapshot.open && snapshot.standIn);
+    const standInSeconds = Math.ceil((snapshot?.standInRemainingMs ?? 0) / 1000);
+    get('.stand-in-line').hidden = !standInSeconds || expired;
+    if (standInSeconds) {
+      const clock = `${Math.floor(standInSeconds / 60)}:${String(standInSeconds % 60).padStart(2, '0')}`;
+      set('[data-counter-hint]', `Stand-in · ${clock} left`);
+    }
+  }
+
+  function cancelResetPrompt() {
+    clearTimeout(resetTimer);
+    resetArmed = false;
+    syncControls();
+  }
+
+  function requestReset() {
+    if (!snapshot || busy) return;
+    if (resetArmed) void act('reset');
+    else {
+      resetArmed = true;
+      resetTimer = window.setTimeout(cancelResetPrompt, 6500);
+      syncControls();
+    }
+  }
+
+  function paint(state: OfficeSnapshot) {
+    const recent = snapshot ? state.events.filter(event => event.cursor > eventCursor).sort((a, b) => b.cursor - a.cursor) : [];
+    const deliveries = state.wireLog.filter(entry =>
+      entry.cursor > pushCursor && entry.method === 'notifications/events/event');
+    const pushedIds = new Set(deliveries.map(entry => (entry.payload as { eventId?: unknown } | undefined)?.eventId));
+    const pushed = snapshot ? state.events.filter(event => pushedIds.has(event.id)) : [];
+    pushCursor = Math.max(pushCursor, ...deliveries.map(entry => entry.cursor));
+    eventCursor = state.cursor;
+    snapshot = state;
+
+    const roomStatus = state.remainingMs <= 0 ? 'closed' : state.open ? 'open' : 'standby';
+    get('.room-status').dataset.status = roomStatus;
+    const streamLabel = roomStatus === 'open' && state.streams ? ` · ${state.streams} ${state.streams === 1 ? 'stream' : 'streams'}` : '';
+    set('[data-room-status]', (roomStatus === 'open' ? 'OPEN' : 'STANDBY') + streamLabel);
+    for (const channel of eventChannels) {
+      const delivery = state.subscriptions?.find(entry => entry.name === channel);
+      const card = get(`[data-event-card="${channel}"]`);
+      card.dataset.live = String(Boolean(delivery?.streams || delivery?.webhooks));
+      for (const stat of ['streams', 'pushed', 'polled', 'webhooks'] as const) {
+        set(`[data-event-card="${channel}"] [data-stat="${stat}"]`, String(delivery?.[stat] ?? 0));
+      }
+      set(`[data-event-card="${channel}"] [data-stat="cursor"]`, delivery?.cursor ?? '—');
+      if (delivery?.pushed && Number(card.dataset.pushed ?? 0) < delivery.pushed && previousStateKey) {
+        card.querySelector('.channel-dot')!.animate([
+          { transform: 'scale(1)', opacity: 1 }, { transform: 'scale(1.9)', opacity: .8 }, { transform: 'scale(1)', opacity: 1 },
+        ], { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 650 });
+      }
+      card.dataset.pushed = String(delivery?.pushed ?? 0);
+    }
+    for (const metric of metrics) set(`[data-score="${metric.id}"]`, String(state.score[metric.id]));
+    paintScene(scene, state, recent, pushed, effects);
+    const stateKey = `${state.activity[0]?.id ?? 0}/${state.activity.length}`;
+    if (stateKey !== previousStateKey) {
+      paintFeed(state);
+      previousStateKey = stateKey;
+    }
+    paintWire(drawer.hidden ? state.wireLog : mergeWire(state.wireLog));
+    syncControls();
+  }
+
+  async function request(path: string, init?: RequestInit) {
+    const signals = [lifetime.signal, AbortSignal.timeout(8000)];
+    if (init?.signal) signals.push(init.signal);
+    const signal = AbortSignal.any(signals);
+    const response = await fetch(`${roomUrl}/${path}`, { ...init, signal, cache: 'no-store' });
+    const data: unknown = await response.json().catch(() => undefined);
+    if (!response.ok) {
+      const message = typeof data === 'object' && data !== null && 'error' in data ? data.error : undefined;
+      throw new Error(typeof message === 'string' ? message : `The office returned HTTP ${response.status}.`);
+    }
+    return data;
+  }
+
+  function mergeWire(entries: WireEntry[]) {
+    const combined = new Map(wireEntries.map(row => [row.cursor, row]));
+    for (const row of entries) combined.set(row.cursor, row);
+    return [...combined.values()].sort((a, b) => b.cursor - a.cursor).slice(0, 300);
+  }
+
+  async function refreshWire(signal?: AbortSignal) {
+    if (drawer.hidden) return;
+    if (wireLogCursor && wireEntries[0]?.cursor === wireLogCursor) return;
+    const data = await request(`log?cursor=${wireLogCursor}`, { signal });
+    if (signal?.aborted || drawer.hidden) return;
+    if (data && typeof data === 'object' && 'cursor' in data && typeof data.cursor === 'number') {
+      wireLogCursor = Math.max(wireLogCursor, data.cursor);
+    }
+    paintWire(mergeWire(normalizeWire(data)));
+  }
+
+  function queueRefresh(delay = 1000) {
+    clearTimeout(refreshTimer);
+    if (!lifetime.signal.aborted) refreshTimer = window.setTimeout(() => { void refresh(); }, delay);
+  }
+
+  async function refresh() {
+    if (busy || lifetime.signal.aborted) return;
+    const index = ++latestRequest;
+    const controller = new AbortController();
+    pollRequest = controller;
+    try {
+      const state = readSnapshot(await request('state', { signal: controller.signal }));
+      if (!state || state.room !== options.room) throw new Error('The office returned an unexpected room state.');
+      if (index !== latestRequest) return;
+      paint(state);
+      await refreshWire(controller.signal).catch(() => {});
+    } catch {
+      if (!controller.signal.aborted && !lifetime.signal.aborted) {
+        set('[data-room-status]', snapshot ? 'Reconnecting…' : 'Office unavailable');
+        get('.room-status').dataset.status = 'standby';
+      }
+    } finally {
+      if (index === latestRequest) queueRefresh();
+    }
+  }
+
+  async function act(action: Action, happening?: Happening) {
+    if (busy || !snapshot || (snapshot.remainingMs <= 0 && action !== 'reset')) return;
+    busy = true;
+    if (action === 'reset') cancelResetPrompt();
+    ++latestRequest;
+    pollRequest?.abort();
+    syncControls();
+    try {
+      const value = await request(action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(action === 'happening' ? { type: happening } : action === 'stand-in' ? { enabled: !snapshot.standIn } : {}),
+      });
+      if (action === 'reset') notify('Shift reset.');
+      const state = readSnapshot(value);
+      if (state?.room === options.room) paint(state);
+    } catch (error) {
+      if (!lifetime.signal.aborted) notify(error instanceof Error ? error.message : 'The counter action failed.', true);
+    } finally {
+      busy = false;
+      syncControls();
+      queueRefresh(0);
+    }
+  }
+
+  function selectTab(id: string, focus = false) {
+    for (const tab of tabs) {
+      const button = get<HTMLButtonElement>(`[data-tab="${tab.id}"]`);
+      const selected = id === tab.id;
+      button.setAttribute('aria-selected', String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      get(`#connect-${tab.id}`).hidden = !selected;
+      if (selected && focus) button.focus();
+    }
+  }
+
+  root.addEventListener('click', event => {
+    const target = (event.target as Element).closest<HTMLElement>('[data-action], [data-copy], [data-tab], [data-display], [data-open-link], [data-counter-primary], [data-cancel-reset], .scene-bell');
+    if (!target) return;
+    if (target.hasAttribute('data-cancel-reset')) {
+      cancelResetPrompt();
+      reset.focus();
+    } else if (target.dataset.action === 'reset' || target.dataset.primaryAction === 'reset') requestReset();
+    else if (target.dataset.primaryAction) void act(target.dataset.primaryAction as Action);
+    else if (target.dataset.action) void act(target.dataset.action as Action, target.dataset.happening as Happening | undefined);
+    else if (target.classList.contains('scene-bell')) void act('bell');
+    else if (target.dataset.tab) selectTab(target.dataset.tab);
+    else if (target.dataset.copy) {
+      const kind = target.dataset.copy as keyof typeof clientCopies;
+      void copyText(clientCopies[kind]).then(
+        () => notify('Copied.'),
+        error => notify(error.message, true),
+      );
+    } else if (target.hasAttribute('data-open-link') && options.openLink) {
+      event.preventDefault();
+      void options.openLink((target as HTMLAnchorElement).href).catch(error => notify(error.message, true));
+    } else if (target.hasAttribute('data-display')) {
+      void options.toggleDisplayMode?.().catch(error => notify(error.message, true));
+    }
+  }, { signal: lifetime.signal });
+  root.addEventListener('keydown', event => {
+    const target = event.target as Element;
+    if (target === bell && [' ', 'Enter'].includes(event.key)) {
+      event.preventDefault();
+      void act('bell');
+      return;
+    }
+    const index = tabs.findIndex(tab => target.id === `connect-tab-${tab.id}`);
+    if (index < 0) return;
+    const next = {
+      ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length,
+      Home: 0,
+      End: tabs.length - 1,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    selectTab(tabs[next].id, true);
+  }, { signal: lifetime.signal });
+  heartbeat.addEventListener('change', () => paintWire(wireEntries), { signal: lifetime.signal });
+  wireToggle.addEventListener('click', () => {
+    drawer.hidden = !drawer.hidden;
+    wireToggle.setAttribute('aria-expanded', String(!drawer.hidden));
+    wireLogCursor = 0;
+    if (!drawer.hidden) queueRefresh(0);
+  }, { signal: lifetime.signal });
+
+  paintScene(scene, undefined);
+  void refresh();
+
+  return {
+    setDisplayMode(available, fullscreen) {
+      if (!displayButton) return;
+      displayButton.hidden = !available;
+      const label = fullscreen ? 'Exit fullscreen' : 'Expand app';
+      displayButton.title = label;
+      displayButton.setAttribute('aria-label', label);
+      displayButton.innerHTML = icon(fullscreen ? 'shrink' : 'expand', 18);
+    },
+    dispose() {
+      lifetime.abort();
+      effects.dispose();
+      pollRequest?.abort();
+      clearTimeout(refreshTimer);
+      clearTimeout(toastTimer);
+      clearTimeout(resetTimer);
+      root.replaceChildren();
+    },
+  };
+}

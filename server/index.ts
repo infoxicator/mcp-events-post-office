@@ -1,0 +1,523 @@
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { extname, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { toNodeHandler } from '@modelcontextprotocol/node';
+import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY, createMcpHandler } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { runStandIn } from './clerk';
+import {
+  COMPLETE, EventError, RoomEvents, eventDefinitions, parseEventInput, pollInput, roomSlug,
+  streamInput, subscribeInput, unsubscribeInput, validateEventEnvelope, validateEventHeader,
+} from './events';
+import { PROTOCOL_VERSION, createOfficeMcp } from './mcp';
+import { EVENT_NAMES, OfficeRegistry, type Room } from './office';
+import { WebhookHub } from './webhooks';
+
+const ROOT = fileURLToPath(new URL('../', import.meta.url));
+const DIST = resolve(ROOT, 'dist');
+const CLERK_SHIFT_MS = 5 * 60_000;
+const transportHeaders = [
+  'Authorization', 'Content-Type', 'Last-Event-ID', 'Mcp-Method', 'Mcp-Name', 'Mcp-Protocol-Version', 'Mcp-Session-Id',
+  'X-Post-Office-Clerk',
+];
+const eventMethods = new Set(['events/list', 'events/poll', 'events/stream', 'events/subscribe', 'events/unsubscribe']);
+const happeningInput = z.enum(['goose', 'rush', 'rain', 'flicker', 'knock']);
+const mediaTypes: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp',
+  '.woff2': 'font/woff2', '.ico': 'image/x-icon', '.py': 'text/x-python; charset=utf-8',
+};
+
+class HttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+interface OfficeOptions {
+  host?: string;
+  port?: number;
+  publicOrigin?: string;
+  production?: boolean;
+  html?: () => Promise<string>;
+  now?: () => number;
+  clerkShiftMs?: number;
+  allowLocalWebhooks?: boolean;
+}
+interface Rpc {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+function json(res: ServerResponse, body: unknown, status = 200) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+function rpcError(res: ServerResponse, id: Rpc['id'], error: EventError) {
+  json(res, {
+    jsonrpc: '2.0', id: id ?? null,
+    error: { code: error.code, message: error.message, ...(error.data ? { data: error.data } : {}) },
+  }, error.status);
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const maxBytes = 256 * 1024;
+  if (Number(req.headers['content-length']) > maxBytes) throw new HttpError(413, 'Request body is too large.');
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const part of req) {
+    const bytes = Buffer.isBuffer(part) ? part : Buffer.from(part);
+    size += bytes.length;
+    if (size > maxBytes) throw new HttpError(413, 'Request body is too large.');
+    parts.push(bytes);
+  }
+  if (!size) return {};
+  try {
+    return JSON.parse(Buffer.concat(parts).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'Invalid JSON body.');
+  }
+}
+
+function isLoopback(hostname: string) {
+  return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostname);
+}
+
+function cors(req: IncomingMessage, res: ServerResponse, local: URL, origin: URL) {
+  const host = URL.parse(`http://${req.headers.host ?? ''}`);
+  const localHost = host && isLoopback(host.hostname) && host.port === local.port;
+  if (!localHost && host?.host !== origin.host && host?.host !== local.host) throw new HttpError(403, 'Invalid Host header.');
+  const value = req.headers.origin;
+  if (!value) return;
+  const source = URL.parse(value);
+  const localOrigin = source?.protocol === 'http:' && isLoopback(source.hostname);
+  if (origin.origin === local.origin && value !== local.origin && !localOrigin) throw new HttpError(403, 'Invalid request origin.');
+  res.setHeader('Access-Control-Allow-Origin', origin.origin === local.origin ? value : '*');
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', transportHeaders.join(', '));
+  res.setHeader('Access-Control-Expose-Headers', 'Mcp-Protocol-Version, Mcp-Session-Id');
+}
+
+async function serveFile(req: IncomingMessage, res: ServerResponse, root: string, pathname: string, page = false) {
+  let name: string;
+  try {
+    name = resolve(root, '.' + decodeURIComponent(pathname));
+  } catch {
+    return false;
+  }
+  if (!name.startsWith(root + sep)) return false;
+  let bytes: Buffer | string;
+  try {
+    bytes = await readFile(name);
+  } catch (error) {
+    if (['ENOENT', 'EISDIR', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
+  }
+  if (page) bytes = bytes.toString().replace(/(src|href)="\.\/assets\//g, '$1="/assets/');
+  res.writeHead(200, {
+    'Content-Type': mediaTypes[extname(name)] ?? 'application/octet-stream',
+    'Cache-Control': pathname.includes('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    ...(pathname === '/clerk.py' && { 'Content-Disposition': 'attachment; filename="clerk.py"' }),
+  });
+  res.end(req.method === 'HEAD' ? undefined : bytes);
+  return true;
+}
+
+export async function startOffice(options: OfficeOptions = {}) {
+  const now = options.now ?? Date.now;
+  const bindHost = options.host ?? '127.0.0.1';
+  const loopback = bindHost === '::' || bindHost === '::1' ? '[::1]' : '127.0.0.1';
+  const fixedOrigin = options.publicOrigin ? new URL(options.publicOrigin).origin : undefined;
+  const registry = new OfficeRegistry(now);
+  const rooms = new Map<string, RoomEvents>();
+  const standIns = new Map<string, { abort: AbortController; done: Promise<void>; expiresAt: number }>();
+  const webhooks = new WebhookHub(options.allowLocalWebhooks ?? (!options.production && !fixedOrigin && isLoopback(bindHost)), {
+    presence(slug, id, active) {
+      const room = rooms.get(slug)?.room;
+      if (active) room?.addClerk(id);
+      else room?.removeClerk(id);
+    },
+    delivery(slug, name, phase, eventId) {
+      rooms.get(slug)?.room.wire({
+        direction: 'out', method: 'webhook', summary: `${name} · ${phase}`,
+        payload: { name, phase, ...(eventId ? { eventId } : {}) },
+      });
+    },
+  });
+  let vite: Awaited<ReturnType<typeof import('vite')['createServer']>> | undefined;
+  let bundled: Promise<string> | undefined;
+  const html = options.html ?? (options.production
+    ? () => readFile(resolve(DIST, 'mcp/mcp-app.html'), 'utf8')
+    : () => {
+      bundled ??= (async () => {
+        const { build } = await import('vite');
+        const result = await build({ root: ROOT, configFile: resolve(ROOT, 'vite.mcp.config.ts'), build: { write: false } });
+        const outputs = Array.isArray(result) ? result : [result];
+        const page = outputs.flatMap(output => 'output' in output ? output.output : [])
+          .find(asset => asset.type === 'asset' && asset.fileName === 'mcp-app.html');
+        if (page?.type !== 'asset') throw new Error('The MCP app build did not produce HTML.');
+        return typeof page.source === 'string' ? page.source : Buffer.from(page.source).toString('utf8');
+      })().catch(error => {
+        bundled = undefined;
+        throw error;
+      });
+      return bundled;
+    });
+
+  const attach = (room: Room) => {
+    let events = rooms.get(room.slug);
+    if (!events) {
+      events = new RoomEvents(room, now);
+      const eventChannel = events;
+      rooms.set(room.slug, eventChannel);
+      room.subscribe(event => {
+        if (event.deliveryCursor !== undefined) webhooks.publish(room.slug, eventChannel.occurrence(event));
+      });
+    }
+    return events;
+  };
+
+  const getRoom = (slug?: string) => attach(registry.get(slug)).room;
+  let activeRoomSlug: string | undefined;
+  const openRoom = (slug?: string) => {
+    const room = attach(registry.create(slug)).room;
+    if (room.expiresAt <= now()) room.reset();
+    else room.reopen();
+    return room;
+  };
+  const handlers = new Map<string, ReturnType<typeof toNodeHandler>>();
+  const getMcpHandler = (origin: string, scopedRoom?: string) => {
+    const scope = scopedRoom ?? '';
+    let handler = handlers.get(scope);
+    if (!handler) {
+      const mcp = createMcpHandler(() => createOfficeMcp({
+        origin, scopedRoom, html,
+        openRoom: slug => {
+          const room = openRoom(slug);
+          if (!scopedRoom) activeRoomSlug = room.slug;
+          return room;
+        },
+        room: slug => {
+          const room = getRoom(slug ?? activeRoomSlug);
+          if (room.expiresAt <= now()) throw new Error('This room has expired.');
+          return room;
+        },
+        subscriptionKey: slug => attach(getRoom(slug)).key,
+      }));
+      handler = toNodeHandler({
+        async fetch(request, options) {
+          const rpc = options?.parsedBody as Rpc | undefined;
+          const discover = rpc?.method === 'server/discover';
+          const modernTool = rpc?.method === 'tools/call' && request.headers.get('Mcp-Protocol-Version') === PROTOCOL_VERSION;
+          if (!discover && !modernTool) return mcp.fetch(request, options);
+          if (discover && !request.headers.has('Mcp-Protocol-Version') && !rpc.params?._meta) {
+            // Lightweight clients can bootstrap discovery before constructing their 2026 envelope.
+            const headers = new Headers(request.headers);
+            headers.set('Mcp-Protocol-Version', PROTOCOL_VERSION);
+            if (!headers.has('Mcp-Method')) headers.set('Mcp-Method', 'server/discover');
+            request = new Request(request, { headers });
+            options = {
+              ...options,
+              parsedBody: { ...rpc, params: {
+                ...rpc.params, _meta: { [PROTOCOL_VERSION_META_KEY]: PROTOCOL_VERSION, [CLIENT_CAPABILITIES_META_KEY]: {} },
+              } },
+            };
+          }
+          const response = await mcp.fetch(request, options);
+          if (!response.headers.get('Content-Type')?.includes('application/json')) return response;
+          const message = await response.json() as {
+            jsonrpc: '2.0'; id: Rpc['id']; result?: { capabilities?: Record<string, unknown> };
+            error?: { code: number; message: string };
+          };
+          const headers = new Headers(response.headers);
+          headers.delete('Content-Length');
+          if (discover && message.result?.capabilities) message.result.capabilities.events = {};
+          const name = rpc.params?.name;
+          if (modernTool && typeof name === 'string' && message.error?.code === -32602 && message.error.message === `Tool ${name} not found`) {
+            return Response.json({
+              jsonrpc: '2.0', id: message.id,
+              result: { ...COMPLETE, isError: true, content: [{ type: 'text', text: `Unknown tool: ${name}` }] },
+            }, { headers });
+          }
+          return Response.json(message, { status: response.status, headers });
+        },
+      });
+      handlers.set(scope, handler);
+    }
+    return handler;
+  };
+
+  const request = async (req: IncomingMessage, res: ServerResponse) => {
+    const address = http.address();
+    if (!address || typeof address === 'string') throw new HttpError(503, 'The office is starting.');
+    const local = new URL(`http://${loopback}:${address.port}`);
+    const origin = new URL(fixedOrigin ?? local.origin);
+    const url = new URL(req.url ?? '/', origin);
+    const scoped = url.pathname.match(/^\/r\/([^/]+)(?:\/(.*))?$/);
+    const scopedRoom = scoped?.[1];
+    const action = scoped?.[2];
+    if (scopedRoom && !roomSlug.safeParse(scopedRoom).success) throw new HttpError(400, 'Invalid room name.');
+    const mcp = url.pathname === '/mcp' || Boolean(scopedRoom && action === 'mcp');
+    const api = scopedRoom && action && ['state', 'log', 'stand-in', 'bell', 'happening', 'reset', 'control'].includes(action);
+    if (mcp || api) {
+      cors(req, res, local, origin);
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
+    }
+
+    if (mcp) {
+      if (scopedRoom) getRoom(scopedRoom);
+      let body: unknown;
+      if (req.method === 'POST') {
+        try {
+          body = await readJson(req);
+        } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          rpcError(res, null, new EventError(-32700, error.message, undefined, error.status));
+          return;
+        }
+      }
+      const rpc = body as Rpc | undefined;
+      if (rpc?.method && eventMethods.has(rpc.method) && req.headers['mcp-protocol-version'] === PROTOCOL_VERSION) {
+        const method = rpc.method;
+        let webhookRoom: Room | undefined;
+        try {
+          if (rpc.jsonrpc !== '2.0' || (typeof rpc.id !== 'string' && typeof rpc.id !== 'number')) {
+            throw new EventError(-32600, 'An event request must have a JSON-RPC ID.', undefined, 400);
+          }
+          validateEventEnvelope(req, rpc.params);
+          validateEventHeader(req, method);
+          if (method === 'events/list') {
+            parseEventInput(z.object({ cursor: z.string().nullish() }).optional(), rpc.params);
+            rooms.get(scopedRoom ?? activeRoomSlug ?? '')?.room.wire({
+              direction: 'in', method, summary: method, payload: {},
+            });
+            json(res, { jsonrpc: '2.0', id: rpc.id, result: { ...COMPLETE, events: eventDefinitions(Boolean(scopedRoom)) } });
+            return;
+          }
+          const inputSchema = method === 'events/poll' ? pollInput : method === 'events/stream' ? streamInput
+            : method === 'events/subscribe' ? subscribeInput : unsubscribeInput;
+          const input = parseEventInput(inputSchema, rpc.params);
+          validateEventHeader(req, method, input.name);
+          const slug = scopedRoom ?? input.arguments?.room;
+          const events = slug && rooms.get(slug);
+          if (!events) throw new EventError(-32024, 'Use the room event filter from open_post_office.');
+          const name = events.authorize(input.name, input.arguments, !scopedRoom);
+          const room = events.room;
+          if (method === 'events/stream') {
+            events.stream(req, res, rpc.id, name, streamInput.parse(input));
+            return;
+          }
+          let result: object = COMPLETE;
+          if (method === 'events/poll') {
+            const poll = pollInput.parse(input);
+            const page = events.poll(name, poll);
+            const quiet = page.events.length === 0;
+            room.wire({ direction: 'in', method, summary: name, quiet, payload: { name, cursor: poll.cursor ?? null } });
+            room.wire({
+              direction: 'out', method: 'events/poll result', summary: name + ' · ' + page.events.length + ' events', quiet,
+              payload: { name, cursor: page.cursor, events: page.events, truncated: page.truncated },
+            });
+            json(res, { jsonrpc: '2.0', id: rpc.id, result: page });
+            return;
+          }
+          webhookRoom = room;
+          room.wire({
+            direction: 'in', method, summary: name,
+            payload: { name, ...('cursor' in input ? { cursor: input.cursor } : {}) },
+          });
+          if (method === 'events/subscribe') {
+            const subscription = subscribeInput.parse(input);
+            result = {
+              ...COMPLETE,
+              ...await webhooks.subscribe(room.slug, name, subscription, () => {
+                const replay = events.replay(name, subscription.cursor, subscription.maxAgeMs);
+                return { ...replay, events: replay.events.map(event => events.occurrence(event)) };
+              }, room.expiresAt),
+            };
+          } else {
+            webhooks.unsubscribe(room.slug, name, unsubscribeInput.parse(input).delivery.url);
+          }
+          room.wire({ direction: 'out', method: method + ' result', summary: name, payload: result });
+          json(res, { jsonrpc: '2.0', id: rpc.id, result });
+        } catch (error) {
+          if (!(error instanceof EventError)) throw error;
+          webhookRoom?.wire({
+            direction: 'out', method: method + ' result', summary: String(rpc.params?.name),
+            payload: { isError: true, code: error.code, text: error.message },
+          });
+          rpcError(res, rpc.id, error);
+        }
+        return;
+      }
+      await getMcpHandler(origin.origin, scopedRoom)(req, res, body);
+      return;
+    }
+
+    if (url.pathname === '/health' && req.method === 'GET') {
+      json(res, { ok: true, name: 'Postman Space Post Office', rooms: rooms.size, mode: options.production ? 'production' : 'development' });
+      return;
+    }
+
+    if (api) {
+      const room = getRoom(scopedRoom);
+      const state = (view = room.snapshot()) => ({
+        ...view,
+        standInRemainingMs: Math.max(0, (standIns.get(room.slug)?.expiresAt ?? 0) - Date.now()),
+        subscriptions: EVENT_NAMES.map(name => ({
+          name, streams: room.streamCount(name), webhooks: webhooks.count(room.slug, name), ...room.deliveryStats(name),
+        })),
+      });
+      if (req.method === 'GET' && action === 'state') {
+        json(res, state(room.watch()));
+        return;
+      }
+      if (req.method === 'GET' && action === 'log') {
+        const cursor = Number(url.searchParams.get('cursor') ?? url.searchParams.get('after') ?? 0);
+        if (!Number.isSafeInteger(cursor) || cursor < 0) throw new HttpError(400, 'Invalid log cursor.');
+        json(res, { boot: room.instance, ...room.wireSince(cursor) });
+        return;
+      }
+      if (req.method !== 'POST' || action === 'state' || action === 'log') throw new HttpError(405, 'Method not allowed.');
+      const raw = await readJson(req);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'Invalid control request.');
+      const input = raw as { action?: string; type?: string; kind?: string; enabled?: boolean; mode?: 'push' | 'poll' };
+      const control = action === 'control' ? input.action : action;
+      if (room.expiresAt <= now() && control !== 'reset') throw new HttpError(410, 'This room has expired.');
+      switch (control) {
+        case 'stand-in': {
+          if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new HttpError(400, 'Invalid stand-in setting.');
+          if (input.mode !== undefined && input.mode !== 'push' && input.mode !== 'poll') throw new HttpError(400, 'Invalid stand-in delivery mode.');
+          const current = standIns.get(room.slug);
+          if (input.enabled ?? !current) {
+            if (!current) {
+              room.reopen();
+              const abort = new AbortController();
+              const duration = options.clerkShiftMs ?? CLERK_SHIFT_MS;
+              const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(duration)]);
+              room.standIn = true;
+              const clerk = { abort, done: Promise.resolve(), expiresAt: Date.now() + duration };
+              standIns.set(room.slug, clerk);
+              clerk.done = runStandIn({
+                endpoint: `${local.origin}/r/${room.slug}/mcp`,
+                filter: { room: room.slug, subscription_key: attach(room).key },
+                signal, mode: input.mode,
+              }).catch(error => {
+                if (!signal.aborted) console.error('Stand-in clerk ended:', error);
+              }).finally(() => {
+                if (standIns.get(room.slug) === clerk) {
+                  standIns.delete(room.slug);
+                  room.standIn = false;
+                }
+              });
+            }
+          } else if (current) {
+            current.abort.abort();
+            await current.done;
+          }
+          break;
+        }
+        case 'bell':
+          room.happening('knock');
+          break;
+        case 'happening': {
+          const kind = happeningInput.safeParse(input.type ?? input.kind);
+          if (!kind.success) throw new HttpError(400, 'Unknown street happening.');
+          room.happening(kind.data);
+          break;
+        }
+        case 'reset':
+          room.reset();
+          break;
+        default:
+          throw new HttpError(400, 'Unknown counter control.');
+      }
+      json(res, state());
+      return;
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
+    if (url.pathname === '/clerk.py' && await serveFile(req, res, resolve(ROOT, 'public'), url.pathname)) return;
+    if (/^\/(?:mcp\/)?assets\//.test(url.pathname)) res.setHeader('Access-Control-Allow-Origin', '*');
+    if (options.production) {
+      const page = url.pathname === '/' || Boolean(scopedRoom && !action);
+      if (await serveFile(req, res, DIST, page ? '/index.html' : url.pathname, page)) return;
+    } else {
+      if (scopedRoom && !action) req.url = '/';
+      await new Promise<void>((done, reject) => {
+        res.once('finish', done);
+        res.once('close', done);
+        vite!.middlewares(req, res, (error?: Error) => error ? reject(error) : done());
+      });
+      if (res.writableEnded || res.destroyed) return;
+    }
+    throw new HttpError(404, 'Not found.');
+  };
+
+  const http = createServer((req, res) => void request(req, res).catch(error => {
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) { res.destroy(); return; }
+    if (error instanceof HttpError) json(res, { error: error.message }, error.status);
+    else {
+      console.error(error);
+      json(res, { error: 'The post office could not complete this request.' }, 500);
+    }
+  }));
+  if (!options.production) {
+    const { createServer: createVite } = await import('vite');
+    vite = await createVite({ root: ROOT, server: { middlewareMode: true, hmr: { server: http } }, appType: 'spa' });
+    vite.watcher.on('change', () => { bundled = undefined; });
+  }
+
+  http.listen(options.port ?? 5277, bindHost);
+  try {
+    await once(http, 'listening');
+  } catch (error) {
+    await vite?.close();
+    throw error;
+  }
+  const address = http.address();
+  if (!address || typeof address === 'string') throw new Error('The office did not bind to a TCP port.');
+  const origin = fixedOrigin ?? `http://${loopback}:${address.port}`;
+  const ticks = setInterval(() => {
+    const time = now();
+    for (const events of rooms.values()) {
+      events.room.tick(time);
+      if (time >= events.room.expiresAt) {
+        events.close(true);
+        standIns.get(events.room.slug)?.abort.abort();
+      }
+    }
+    webhooks.prune();
+  }, 250);
+  ticks.unref();
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    clearInterval(ticks);
+    for (const clerk of standIns.values()) clerk.abort.abort();
+    for (const events of rooms.values()) events.close();
+    webhooks.close();
+    const stopped = new Promise<void>((done, reject) => http.close(error => error ? reject(error) : done()));
+    http.closeIdleConnections();
+    await Promise.all([stopped, vite?.close(), ...[...standIns.values()].map(clerk => clerk.done)]);
+  })();
+  return { http, origin, registry, close };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const office = await startOffice({
+    port: Number(process.env.PORT ?? 5277),
+    host: process.env.HOST ?? '127.0.0.1',
+    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN,
+    production: process.argv.includes('--production'),
+    allowLocalWebhooks: process.env.POST_OFFICE_LOCAL_WEBHOOKS === '1' ? true : undefined,
+  });
+  console.log(`Postman Space Post Office at ${office.origin}\nMCP endpoint ${office.origin}/mcp`);
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => { void office.close().catch(error => { console.error(error); process.exitCode = 1; }); });
+  }
+}

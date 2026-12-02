@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#11141c">
+  <title>Postman Space Post Office · MCP Host</title>
+  <style>
+    * { box-sizing: border-box }
+    :root { color-scheme: dark; background: #11141c; color: #f8fafc; font: 13px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif }
+    body { margin: 0 }
+    header { height: 45px; padding: 5px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #2a3042; background: #1a1e2a }
+    header div { display: flex; align-items: center; gap: 10px }
+    b { font-weight: 650 }
+    small { color: #94a3b8; font-size: 11px }
+    small::before { content: ''; display: inline-block; vertical-align: 1px; border-radius: 50%; width: 6px; height: 6px; background: #64748b; margin-right: 5px }
+    small[data-connected="true"]::before { background: #2dd4bf; box-shadow: 0 0 7px #2dd4bf90 }
+    button { font: inherit; padding: 5px 8px; border: 1px solid #384257; background: #1e2332; color: #cbd5e1; border-radius: 7px; cursor: pointer; white-space: nowrap }
+    button:enabled:hover { background: #2a3042; color: #f8fafc }
+    button:disabled { opacity: .48; cursor: default }
+    button:focus-visible { outline: 2px solid #5eeadd; outline-offset: 2px }
+    iframe { display: block; width: 100%; height: calc(100dvh - 45px); border: 0; background: #11141c }
+    [hidden] { display: none !important }
+    #diagnostic { margin: 16px; color: #cbd5e1; white-space: pre-wrap }
+    body.fullscreen header { display: none }
+    body.fullscreen iframe { height: 100dvh }
+  </style>
+</head>
+<body>
+  <header>
+    <div><b>MCP Host</b><small id="host-status" role="status">Connecting…</small></div>
+    <button id="host-close" disabled>Close app</button>
+  </header>
+  <p id="diagnostic">Connecting…</p>
+  <iframe id="app-frame" title="Space Post Office MCP sandbox" sandbox="allow-scripts allow-same-origin allow-forms" allow="clipboard-write" hidden></iframe>
+  <script type="module" src="/src/mcp-host.ts"></script>
+</body>
+</html>
