@@ -509,10 +509,13 @@ export async function startOffice(options: OfficeOptions = {}) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const vercelHost = process.env.VERCEL_ENV === 'production'
+    ? process.env.VERCEL_PROJECT_PRODUCTION_URL ?? process.env.VERCEL_URL
+    : process.env.VERCEL_URL;
   const office = await startOffice({
     port: Number(process.env.PORT ?? 5277),
     host: process.env.HOST ?? '127.0.0.1',
-    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN,
+    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN || (vercelHost ? `https://${vercelHost}` : undefined),
     production: process.argv.includes('--production'),
     allowLocalWebhooks: process.env.POST_OFFICE_LOCAL_WEBHOOKS === '1' ? true : undefined,
   });
