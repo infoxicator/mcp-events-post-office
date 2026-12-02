@@ -36,11 +36,11 @@ function applyContext(context: McpUiHostContext) {
   syncDisplay();
 }
 
-function readOrigin(value: unknown) {
+function readUrl(value: unknown) {
   if (typeof value !== 'string') return undefined;
   try {
     const url = new URL(value);
-    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.origin;
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
   } catch { /* Tool output may omit an origin. */ }
 }
 
@@ -55,8 +55,10 @@ app.ontoolresult = result => {
   }
   const metadata = result._meta;
   const output = result.structuredContent as Record<string, unknown> | undefined;
-  const room = output?.room ?? metadata?.room;
-  const origin = readOrigin(metadata?.origin) ?? readOrigin(output?.url) ?? readOrigin(output?.endpoint);
+  const addresses = [output?.url, output?.endpoint, metadata?.roomUrl, metadata?.endpoint].map(readUrl);
+  const room = [output?.room, metadata?.room, ...addresses.map(url => url?.pathname.match(/^\/r\/([^/]+)(?:\/mcp)?\/?$/)?.[1])]
+    .find(isRoomSlug);
+  const origin = (readUrl(metadata?.origin) ?? readUrl(output?.origin) ?? addresses.find(Boolean))?.origin;
   if (!isRoomSlug(room) || !origin) {
     if (!view) showStatus('The host did not send a room address.');
     return;

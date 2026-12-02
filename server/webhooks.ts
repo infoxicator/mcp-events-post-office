@@ -11,10 +11,11 @@ type CallbackFailure = 'connection_refused' | 'timeout' | 'tls_error' | 'http_4x
 type Delivery = { cursor: string; event?: Occurrence; control?: object };
 interface WebhookObserver {
   presence(room: string, id: string, active: boolean): void;
-  delivery(room: string, name: OfficeEventName, phase: string, eventId?: string): void;
+  delivery(room: string, name: OfficeEventName, phase: 'verification' | 'delivered' | 'declined' | 'failed', event?: Occurrence): void;
 }
 interface Subscription {
   id: string;
+  clerk: string;
   room: string;
   name: OfficeEventName;
   url: URL;
@@ -205,11 +206,11 @@ export class WebhookHub {
 
     const position = replay();
     const subscription: Subscription = {
-      id, room, name, url, secret: delivery.secret, expiresAt: refreshBefore(), cursor: position.cursor,
+      id, clerk: identity(room, 'webhook-clerk', url), room, name, url, secret: delivery.secret, expiresAt: refreshBefore(), cursor: position.cursor,
       queue: position.events.map(event => ({ cursor: event.cursor!, event })), draining: false, abort,
     };
     this.subscriptions.set(id, subscription);
-    this.observer?.presence(room, id, true);
+    this.observer?.presence(room, subscription.clerk, true);
     void this.drain(subscription);
     return { id, refreshBefore: new Date(subscription.expiresAt).toISOString(), cursor: position.cursor, truncated: position.truncated };
   }
@@ -243,23 +244,26 @@ export class WebhookHub {
         const { event, cursor, control } = subscription.queue[0];
         const body = JSON.stringify(event ?? control);
         const id = event?.eventId ?? `msg_${randomUUID()}`;
+        let phase: 'delivered' | 'declined' | 'failed' = 'failed';
         for (const wait of [0, 1_000, 2_000]) {
           if (wait) await delay(wait, undefined, { signal: subscription.abort.signal, ref: false });
           if (subscription.expiresAt <= Date.now()) break;
           try {
             const response = await post(subscription.url, body, signedHeaders(subscription.secret, id, body, subscription.id), subscription.abort.signal, false);
             if (response.status >= 200 && response.status < 300) {
-              this.observer?.delivery(subscription.room, subscription.name, 'delivered', event?.eventId);
+              phase = 'delivered';
               break;
             }
             if (response.status === 410 || response.status === 413) {
-              this.observer?.delivery(subscription.room, subscription.name, 'declined', event?.eventId);
+              phase = 'declined';
               break;
             }
           } catch {
             if (subscription.abort.signal.aborted) return;
           }
         }
+        if (subscription.abort.signal.aborted) return;
+        this.observer?.delivery(subscription.room, subscription.name, phase, event);
         subscription.cursor = cursor;
         subscription.queue.shift();
       }
@@ -275,7 +279,9 @@ export class WebhookHub {
     if (!subscription) return false;
     this.subscriptions.delete(id);
     subscription.abort.abort();
-    this.observer?.presence(subscription.room, id, false);
+    if (![...this.subscriptions.values()].some(entry => entry.clerk === subscription.clerk)) {
+      this.observer?.presence(subscription.room, subscription.clerk, false);
+    }
     return true;
   }
 

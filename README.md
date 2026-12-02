@@ -15,7 +15,9 @@ npm run dev
 
 Open http://127.0.0.1:5277. Copy the room link to share a shift, or select **Launch Stand-in** for a five-minute shift over real MCP push streams. The **Space Goose**, **Mail Shuttle**, **Meteor Rain**, and **Power Flicker** controls interrupt the counter.
 
-For production, run `npm run build` then `npm start`. Rooms live in memory and expire. Behind an HTTPS reverse proxy, set `POST_OFFICE_ORIGIN` to the public origin and configure `HOST` and `PORT` for the listener.
+Open any **On the wire** pill to see example payloads and fire a test event. Click a processing or ready station to advance its timer. Customer grumbling and departure tests require a waiting customer.
+
+For production, run `npm run build` then `npm start`. Rooms live in memory and expire. Set `HOST` and `PORT` for the listener. Behind a reverse proxy, forward `X-Forwarded-Proto` and `X-Forwarded-Host` so tool URLs and the MCP App CSP use the public origin. Set `POST_OFFICE_ORIGIN` if every request should advertise a particular origin.
 
 ## Run the MCP App
 
@@ -53,7 +55,7 @@ The **Connect** tabs provide the MCP App endpoint, room endpoint, OpenCode comma
 | `sorting.timer` | A station finishes sorting or jams |
 | `street.happening` | A space interruption occurs or a shift resets or closes |
 
-The MCP Events extension (`io.modelcontextprotocol/events`, protocol `2026-07-28`) supports cursor polling, SSE push, and signed webhooks. Use `/r/:room/mcp` to scope calls to a room. On `/mcp`, pass the room in tool arguments and use the exact returned filter for subscriptions. Raw HTTP clients send `Mcp-Method` and `Mcp-Name` on delivery requests. Push consumers can resume from their latest event or heartbeat cursor.
+The MCP Events extension (`io.modelcontextprotocol/events`, protocol `2026-07-28`) supports cursor polling, SSE push, and signed webhooks. Legacy MCP clients such as ChatGPT Work can discover and manage signed webhooks via `initialize`, `events/list`, `events/subscribe`, and `events/unsubscribe`. Use `/r/:room/mcp` to scope calls to a room. On `/mcp`, pass the room in tool arguments and use the exact returned filter for subscriptions. Modern raw HTTP clients send `Mcp-Method` and `Mcp-Name` on delivery requests. Push consumers can resume from their latest event or heartbeat cursor.
 
 ## Verification
 

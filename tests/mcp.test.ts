@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request as nodeRequest } from 'node:http';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
@@ -30,6 +30,28 @@ beforeAll(async () => {
 });
 afterAll(async () => { await office?.close(); });
 
+function requestWithHost(url: string, init: { method?: string; headers: HeadersInit; body?: string }) {
+  const headers = new Headers(init.headers);
+  if (!headers.has('Host')) return fetch(url, init);
+  // Node's fetch replaces Host with the socket destination.
+  return new Promise<Response>((resolve, reject) => {
+    const request = nodeRequest(url, { method: init.method, headers: Object.fromEntries(headers) }, async response => {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of response) chunks.push(Buffer.from(chunk));
+        const status = response.statusCode!;
+        resolve(new Response(status === 204 ? null : Buffer.concat(chunks), {
+          status, headers: Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name, String(value)])),
+        }));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    request.on('error', reject);
+    request.end(init.body);
+  });
+}
+
 function send(method: string, params: Record<string, unknown> = {}, options: {
   room?: string; signal?: AbortSignal; headers?: Record<string, string | null>; legacy?: boolean; id?: number; meta?: object;
 } = {}) {
@@ -46,8 +68,9 @@ function send(method: string, params: Record<string, unknown> = {}, options: {
     if (value === null) requestHeaders.delete(name);
     else requestHeaders.set(name, value);
   }
-  return fetch(office.origin + (room ? '/r/' + room : '') + '/mcp', {
-    method: 'POST', signal, headers: requestHeaders,
+  const url = office.origin + (room ? '/r/' + room : '') + '/mcp';
+  const init = {
+    method: 'POST', headers: requestHeaders,
     body: JSON.stringify({
       jsonrpc: '2.0', id, method,
       params: legacy ? params : {
@@ -58,7 +81,8 @@ function send(method: string, params: Record<string, unknown> = {}, options: {
         },
       },
     }),
-  });
+  };
+  return requestHeaders.has('Host') ? requestWithHost(url, init) : fetch(url, { ...init, signal });
 }
 async function rpc(method: string, params?: Record<string, unknown>, options?: Parameters<typeof send>[2]) {
   const response = await send(method, params, options);
@@ -123,9 +147,74 @@ test('discovery and legacy initialization advertise the office and the Events ex
     protocolVersion: '2025-11-25', serverInfo: { name: 'Postman Space Post Office' }, capabilities: { events: {} },
   });
   expect(legacy.result).not.toHaveProperty('resultType');
-  expect((await rpc('events/list', {}, { legacy: true, room: 'legacy-stamp' })).error?.code).toBe(-32601);
+  expect((await rpc('events/list', {}, { legacy: true, room: 'legacy-stamp' })).result?.events.map((event: { name: string }) => event.name))
+    .toEqual(EVENT_NAMES);
   const bootstrap = await rpc('server/discover', {}, { legacy: true });
   expect(bootstrap.result?.supportedVersions).toEqual([PROTOCOL_VERSION]);
+});
+
+test('proxy hosts get matching tool addresses and widget CSP with sandbox CORS', async () => {
+  const room = 'proxy-port';
+  const sandbox = 'https://widget.web-sandbox.oaiusercontent.com';
+  const scope = '/r/' + room;
+  for (const [headers, expected] of [
+    [{ 'X-Forwarded-Proto': 'https, http', 'X-Forwarded-Host': 'office.example.com, internal:80' }, 'https://office.example.com'],
+    [{ 'X-Forwarded-Proto': 'https', Host: 'preview.example.com' }, 'https://preview.example.com'],
+  ] as const) {
+    const originHeaders = { ...headers, Origin: sandbox };
+    const openResult = await rpc('tools/call', { name: 'open_post_office' }, { room, headers: originHeaders });
+    expect(openResult.result).toMatchObject({
+      structuredContent: { room, url: expected + scope, endpoint: expected + scope + '/mcp' },
+      _meta: { origin: expected },
+    });
+    const resource = await rpc('resources/read', { uri: POST_OFFICE_RESOURCE }, { room, headers: { ...originHeaders, 'Mcp-Name': POST_OFFICE_RESOURCE } });
+    expect(resource.result?.contents[0]).toMatchObject({
+      text: expect.stringContaining(expected + '/mcp/assets/app.css'),
+      _meta: {
+        ui: { csp: { connectDomains: [expected], resourceDomains: [expected] } },
+        'openai/widgetCSP': { connect_domains: [expected], resource_domains: [expected] },
+      },
+    });
+    for (const path of ['/mcp', scope + '/mcp', scope + '/state', scope + '/log', scope + '/trigger', '/mcp/assets/app.css']) {
+      const preflight = await requestWithHost(office.origin + path, { method: 'OPTIONS', headers: {
+        ...originHeaders, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type,mcp-method',
+      } });
+      expect(preflight.status, path).toBe(204);
+      expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect(preflight.headers.get('Access-Control-Allow-Headers')).toContain('Mcp-Method');
+    }
+    for (const source of [sandbox, 'null', 'http://127.0.0.1:5279']) {
+      const response = await requestWithHost(office.origin + scope + '/state', { headers: { ...headers, Origin: source } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect(await response.json()).toMatchObject({ room });
+    }
+  }
+  const local = await fetch(office.origin + scope + '/log', { headers: { Origin: 'null' } });
+  expect(local.status).toBe(200);
+  expect(local.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  const invalid = await requestWithHost(office.origin + scope + '/state', { headers: { Host: 'untrusted.example' } });
+  expect(invalid.status).toBe(403);
+});
+
+test('the listening interface and explicit origin determine direct deployment URLs', async () => {
+  for (const publicOrigin of [undefined, 'https://canonical.example.com']) {
+    const app = await startOffice({ host: '0.0.0.0', port: 0, production: true, fallbackOrigin: 'https://project.vercel.app', publicOrigin });
+    try {
+      const address = app.http.address();
+      if (!address || typeof address === 'string') throw new Error('The deployment has no port.');
+      const response = await requestWithHost(`http://127.0.0.1:${address.port}/mcp`, {
+        method: 'POST',
+        headers: { Host: 'custom.vercel.example', Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'open_post_office', arguments: { room: 'custom-host' } } }),
+      });
+      const body = await response.text();
+      const data = body.split('\n').find(line => line.startsWith('data: '))?.slice(6) ?? body;
+      expect(JSON.parse(data).result?.structuredContent?.url).toBe(`${publicOrigin ?? 'https://custom.vercel.example'}/r/custom-host`);
+    } finally {
+      await app.close();
+    }
+  }
 });
 
 test('events/list advertises all three room schemas and webhook filter requirements', async () => {
@@ -163,6 +252,7 @@ test('modern routing validates HTTP headers, envelope, JSON-RPC method, and even
   const room = 'protocol-envelope';
   const name = 'sorting.timer';
   const cases: { method: string; params: Record<string, unknown>; headers?: Record<string, string | null>; meta?: object; status: number; code: number }[] = [
+    { method: 'events/list', params: {}, headers: { 'Mcp-Protocol-Version': null }, status: 400, code: -32020 },
     { method: 'events/list', params: {}, headers: { 'Mcp-Method': null }, status: 400, code: -32020 },
     { method: 'events/list', params: {}, headers: { 'Mcp-Method': 'tools/list' }, status: 400, code: -32020 },
     { method: 'events/poll', params: { name }, headers: { 'Mcp-Name': null }, status: 400, code: -32020 },
@@ -533,7 +623,7 @@ test('room expiry sends closing, stream termination, and completion in order', a
   }
 });
 
-test('webhooks verify signatures, refresh the same subscription and keep a clerk present', async () => {
+test('SEP-3415 webhooks verify signatures, refresh the same subscription and keep a clerk present', async () => {
   const room = 'webhook-express';
   const name = 'street.happening';
   const key = randomBytes(32);
@@ -573,7 +663,9 @@ test('webhooks verify signatures, refresh the same subscription and keep a clerk
     }));
     expect((await rpc('events/subscribe', { name, delivery: subscribe.delivery }, { room })).result?.id).toBe(first.result?.id);
     time += 31_000;
-    expect(await state(room)).toMatchObject({ open: true, clerks: 1 });
+    expect(await state(room)).toMatchObject({
+      open: true, clerks: 1, subscriptions: expect.arrayContaining([expect.objectContaining({ name, webhooks: 1, pushed: 1 })]),
+    });
     await act(room, 'happening', { type: 'rain' });
     await vi.waitFor(() => {
       expect(messages).toHaveLength(3);
@@ -590,8 +682,8 @@ test('webhooks verify signatures, refresh the same subscription and keep a clerk
         expect.objectContaining({ method: 'events/subscribe', direction: 'in', payload: { name, cursor: `${boot}:0` } }),
         expect.objectContaining({ method: 'events/subscribe result', direction: 'out', payload: expect.objectContaining({ id: first.result?.id }) }),
         expect.objectContaining({ method: 'webhook', direction: 'out', payload: { name, phase: 'verification' } }),
-        expect.objectContaining({ method: 'webhook', direction: 'out', payload: { name, phase: 'delivered', eventId: messages[2].body.eventId } }),
-        expect.objectContaining({ method: 'webhook', direction: 'out', payload: { name, phase: 'declined', eventId: messages[3].body.eventId } }),
+        expect.objectContaining({ method: 'webhook', direction: 'out', payload: { ...messages[2].body, name, phase: 'delivered' } }),
+        expect.objectContaining({ method: 'webhook', direction: 'out', payload: { ...messages[3].body, name, phase: 'declined' } }),
       ]));
     });
     expect((await rpc('events/unsubscribe', { name, delivery: { url } }, { room })).result?.resultType).toBe('complete');
@@ -607,6 +699,130 @@ test('webhooks verify signatures, refresh the same subscription and keep a clerk
   } finally {
     await new Promise<void>(resolve => callback.close(() => resolve()));
   }
+});
+
+test('legacy MCP lists, verifies, delivers, and unsubscribes signed webhooks for all three channels', async () => {
+  const room = 'work-webhook';
+  const key = randomBytes(32);
+  const secret = 'whsec_' + key.toString('base64');
+  const signed: { body: Record<string, unknown>; valid: boolean }[] = [];
+  const receiver = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const { 'webhook-id': id, 'webhook-timestamp': timestamp, 'webhook-signature': signature } = req.headers;
+    const body = JSON.parse(raw);
+    const valid = (body.type === 'verification' || id === body.eventId)
+      && signature === 'v1,' + createHmac('sha256', key).update(`${id}.${timestamp}.${raw}`).digest('base64');
+    signed.push({ body, valid });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(body.type === 'verification' ? { challenge: body.challenge } : {}));
+  });
+  receiver.listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  try {
+    const address = receiver.address();
+    if (!address || typeof address === 'string') throw new Error('The receiver has no port.');
+    const url = `http://127.0.0.1:${address.port}/legacy`;
+    const legacy = { legacy: true, headers: { 'Mcp-Protocol-Version': '2025-11-25' } };
+    const initialized = await rpc('initialize', {
+      protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'ChatGPT Work test', version: '1' },
+    }, { legacy: true });
+    expect(initialized.result?.capabilities.events).toEqual({});
+    expect((await rpc('events/list', {}, legacy)).result?.events)
+      .toMatchObject(EVENT_NAMES.map(name => ({ name, delivery: ['webhook'] })));
+    const opened = await rpc('tools/call', { name: 'open_post_office', arguments: { room } }, legacy);
+    const { event_filter } = opened.result?.structuredContent;
+    const [customer, timer, street] = EVENT_NAMES;
+    const delivery = { mode: 'webhook', url, secret };
+    for (const [index, name] of EVENT_NAMES.entries()) {
+      const options = index === 0 ? legacy : { room, legacy: true };
+      const args = index === 0 ? { arguments: event_filter } : {};
+      expect((await rpc('events/subscribe', { name, ...args, delivery }, options)).result)
+        .toMatchObject({ id: expect.any(String), refreshBefore: expect.any(String) });
+      expect(signed[index]).toEqual({ body: { type: 'verification', challenge: expect.any(String) }, valid: true });
+    }
+
+    expect(await state(room)).toMatchObject({ open: true, clerks: 1, streams: 0 });
+    expect((await state(room)).subscriptions).toMatchObject(EVENT_NAMES.map(name => ({ name, webhooks: 1, pushed: 0 })));
+    await act(room, 'trigger', { event: customer, kind: 'arrived' });
+    await act(room, 'trigger', { event: timer, kind: 'ready' });
+    await act(room, 'trigger', { event: street, kind: 'moths' });
+    await vi.waitFor(async () => {
+      expect(signed.slice(3)).toEqual(expect.arrayContaining([
+        { body: expect.objectContaining({ name: customer, data: expect.objectContaining({ kind: 'arrived' }) }), valid: true },
+        { body: expect.objectContaining({ name: timer, data: expect.objectContaining({ state: 'ready' }) }), valid: true },
+        { body: expect.objectContaining({ name: street, data: expect.objectContaining({ kind: 'moths' }) }), valid: true },
+      ]));
+      expect((await state(room)).subscriptions).toMatchObject(EVENT_NAMES.map(name => ({ name, webhooks: 1, pushed: 1 })));
+      const log = await wire(room);
+      for (const name of EVENT_NAMES) {
+        expect(log.entries).toContainEqual(expect.objectContaining({
+          method: 'webhook', payload: expect.objectContaining({ name, phase: 'delivered', eventId: expect.any(String) }),
+        }));
+      }
+    });
+    for (const [index, name] of EVENT_NAMES.entries()) {
+      const options = index === 0 ? { legacy: true } : { ...legacy, room };
+      const args = index === 0 ? { arguments: event_filter } : {};
+      expect((await rpc('events/unsubscribe', { name, ...args, delivery: { mode: 'webhook', url } }, options)).result).toEqual({});
+      expect((await state(room)).open).toBe(index < 2);
+    }
+    expect((await state(room)).subscriptions).toMatchObject(EVENT_NAMES.map(name => ({ name, webhooks: 0, pushed: 1 })));
+  } finally {
+    await new Promise<void>(resolve => receiver.close(() => resolve()));
+  }
+});
+
+test('room triggers publish real customer, timer, and street occurrences to push, poll, and the wire', async () => {
+  const room = 'trigger-orbit';
+  const [customer, timer, street] = EVENT_NAMES;
+  const triggers = [
+    { event: customer, kinds: ['arrived', 'grumbling', 'left'] },
+    { event: timer, kinds: ['ready', 'jammed'] },
+    { event: street, kinds: ['goose', 'rush', 'rain', 'flicker', 'moths'] },
+  ];
+  for (const { event, kinds } of triggers) {
+    const cursor = (await poll(room, event)).result?.cursor;
+    const logCursor = (await wire(room)).cursor;
+    const push = await stream(room, event);
+    try {
+      expect((await push.next()).method).toBe('notifications/events/active');
+      const delivered: string[] = [];
+      for (const kind of kinds) {
+        const view = await act(room, 'trigger', { event, kind });
+        const frame = await push.next();
+        const data = event === timer ? { state: kind } : { kind };
+        expect(frame).toMatchObject({ method: 'notifications/events/event', params: { name: event, data } });
+        expect(view.events).toContainEqual(expect.objectContaining({ id: frame.params?.eventId, name: event, data: expect.objectContaining({ kind }) }));
+        delivered.push(frame.params?.eventId);
+      }
+      const polled = await poll(room, event, { cursor });
+      expect(polled.result?.events.map((event: { eventId: string }) => event.eventId)).toEqual(delivered);
+      const entries = (await wire(room, logCursor)).entries;
+      for (const eventId of delivered) {
+        expect(entries).toContainEqual(expect.objectContaining({ method: 'trigger', payload: expect.objectContaining({ name: event, eventId }) }));
+        expect(entries).toContainEqual(expect.objectContaining({ method: 'notifications/events/event', payload: expect.objectContaining({ name: event, eventId }) }));
+      }
+    } finally {
+      push.close();
+    }
+  }
+  const invalid = await fetch(`${office.origin}/r/${room}/trigger`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: timer, kind: 'goose' }),
+  });
+  expect(invalid.status).toBe(400);
+});
+
+test('a recreated room discards an earlier boot cursor and returns its current wire history', async () => {
+  const room = 'recreated-shift';
+  const view = await state(room);
+  await call(room, 'look');
+  const url = `${office.origin}/r/${room}/log?cursor=300`;
+  expect(await (await fetch(url + '&boot=' + view.boot)).json()).toMatchObject({ boot: view.boot, entries: [] });
+  expect(await (await fetch(url + '&boot=earlier-boot')).json()).toMatchObject({
+    boot: view.boot, entries: [{ method: 'tools/call' }, { method: 'tools/call result' }],
+  });
 });
 
 test('the stand-in processes and dispatches a customer through loopback MCP requests', async () => {
@@ -680,14 +896,15 @@ test('the poll stand-in resumes cursors, greets and soothes customers, clears a 
   }
 }, 8_000);
 
-test('room controls require a trusted local browser origin and serve sandbox preflight', async () => {
+test('room controls accept external browser origins and serve sandbox preflight', async () => {
   const endpoint = office.origin + '/r/cross-origin-postal/state';
   const origin = 'http://127.0.0.1:5279';
   const preflight = await fetch(endpoint, { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'GET' } });
   expect(preflight.status).toBe(204);
-  expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe(origin);
-  const rejected = await fetch(endpoint, { headers: { Origin: 'https://other.example' } });
-  expect(rejected.status).toBe(403);
+  expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  const sandbox = await fetch(endpoint, { headers: { Origin: 'https://other.example' } });
+  expect(sandbox.status).toBe(200);
+  expect(sandbox.headers.get('Access-Control-Allow-Origin')).toBe('*');
   const health = await fetch(office.origin + '/health').then(response => response.json());
   expect(health).toMatchObject({ ok: true, mode: 'production' });
 });

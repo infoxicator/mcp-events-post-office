@@ -1,4 +1,4 @@
-import type { Happening, OfficeSnapshot, WireEntry } from '../server/office';
+import type { EventTrigger, Happening, OfficeSnapshot, WireEntry } from '../server/office';
 import { icon, postmanMark, type Icon } from './art';
 import { paintScene, sceneMarkup, sceneEffects } from './scene';
 import './style.css';
@@ -46,12 +46,42 @@ const metrics = [
   { id: 'deadLettered', label: 'Airlock' },
 ] as const;
 const eventChannels = ['postoffice.customer', 'sorting.timer', 'street.happening'] as const;
+const eventGuide = {
+  'postoffice.customer': {
+    meaning: 'A customer arrives, grumbles as patience drops, or leaves.',
+    kinds: 'arrived · grumbling · left',
+    example: { kind: 'arrived', customer_id: 'c1', name: 'Mint', item: 'postcard', patience_s: 150 },
+    triggers: [
+      ['arrived', 'Arrived', 'Seat a customer at a free dock'],
+      ['grumbling', 'Grumbling', 'Make a waiting customer grumble'],
+      ['left', 'Left', 'Make a waiting customer leave'],
+    ],
+  },
+  'sorting.timer': {
+    meaning: 'A station finishes sorting after 8–30 seconds or jams if ready mail sits too long.',
+    kinds: 'ready · jammed',
+    example: { station: 'press-1', item: 'airmail', state: 'ready' },
+    triggers: [
+      ['ready', 'Ready', 'Finish processing now, or sort a demo item'],
+      ['jammed', 'Jammed', 'Jam an active station, or jam a demo press'],
+    ],
+  },
+  'street.happening': {
+    meaning: 'Space Goose, Mail Shuttle, Meteor Rain, Power Flicker, Space Moths, or a shift change.',
+    kinds: 'goose · rush · rain · flicker · moths · closing · fresh_shift',
+    example: { kind: 'goose', text: 'HONK! A space goose waddled across the counter.' },
+    triggers: [
+      ...weather.map(({ type, label }) => [type, label, `Trigger ${label}`]),
+      ['moths', 'Space Moths', 'Release space moths from the airlock'],
+    ],
+  },
+};
 const activityLabels: Record<string, string> = {
   'postoffice.customer': 'Customer', 'sorting.timer': 'Sorting timer', 'left waiting': 'Customer left',
   'process()': 'Sorting started', 'dispatch()': 'Dispatched', 'clear()': 'Sent to airlock',
   'say()': 'Clerk spoke', 'events/stream': 'Stream changed', 'look()': 'Clerk on duty',
 };
-type Action = 'stand-in' | 'bell' | 'happening' | 'reset';
+type Action = 'stand-in' | 'bell' | 'happening' | 'reset' | 'trigger';
 
 function markup(options: PostOfficeOptions, roomUrl: string, connections: Record<typeof tabs[number]['id'], string>) {
   const home = escapeHtml(new URL('/', options.origin).href);
@@ -84,7 +114,7 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
         </header>
         <button type="button" class="button button-primary" data-counter-primary disabled>Launch Stand-in</button>
         <div class="action-buttons">
-          ${weather.map(entry => `<button type="button" class="button" data-action="happening" data-happening="${entry.type}"${entry.type === 'rain' ? ' aria-pressed="false"' : ''}>${icon(entry.icon)}<span>${entry.label}</span></button>`).join('')}
+          ${weather.map(entry => `<button type="button" class="button" data-action="happening" data-happening="${entry.type}" data-event-accent="street.happening" title="${entry.label} · fires street.happening"${entry.type === 'rain' ? ' aria-pressed="false"' : ''}>${icon(entry.icon)}<span>${entry.label}</span></button>`).join('')}
         </div>
       </section>
 
@@ -124,11 +154,17 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
       <div class="wire-bar">
         <h2 id="channels-title">On the wire</h2>
         <div class="wire-channels">
-          ${eventChannels.map(name => `<details class="event-channel" data-event-card="${name}">
-            <summary><code>${name}</code><span class="channel-dot"></span></summary>
+          ${eventChannels.map(name => `<details class="event-channel" name="wire-event-inspector" data-event-card="${name}">
+            <summary title="Inspect and trigger ${name}"><code>${name}</code><span class="channel-dot" aria-hidden="true"></span>${icon('chevron', 12)}</summary>
             <div class="channel-stats">
-              <div><span><b data-stat="streams">0</b> streams</span><span><b data-stat="pushed">0</b> pushed</span><span><b data-stat="polled">0</b> polled</span><span><b data-stat="webhooks">0</b> webhooks</span></div>
-              <span>Cursor <code data-stat="cursor">—</code></span>
+              <p>${eventGuide[name].meaning}</p>
+              <code class="channel-kinds">${eventGuide[name].kinds}</code>
+              <pre aria-label="Example payload">${escapeHtml(JSON.stringify(eventGuide[name].example, null, 2))}</pre>
+              <div class="channel-numbers"><span><b data-stat="streams">0</b> streams</span><span><b data-stat="webhooks">0</b> webhooks</span><span><b data-stat="pushed">0</b> pushed</span><span><b data-stat="polled">0</b> polled</span></div>
+              <span class="channel-cursor">Cursor <code data-stat="cursor">—</code></span>
+              <div class="channel-triggers" role="group" aria-label="Trigger ${name}">
+                ${eventGuide[name].triggers.map(([kind, label, hint]) => `<button class="button" type="button" data-trigger="${kind}" title="${hint}" disabled>${label}</button>`).join('')}
+              </div>
             </div>
           </details>`).join('')}
         </div>
@@ -139,6 +175,7 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
       </div>
       <div id="wire-drawer" hidden>
         <div class="wire-tools"><span><b data-wire-count>0</b> entries</span><label><input type="checkbox" data-show-heartbeats> Heartbeats</label></div>
+        <p class="empty-message" data-wire-error role="status" hidden></p>
         <div class="wire-content" data-wire></div>
       </div>
     </section>
@@ -161,15 +198,6 @@ async function copyText(value: string) {
     if (previousFocus instanceof HTMLElement) previousFocus.focus();
     if (!copied) throw new Error('Clipboard access is unavailable in this view.');
   }
-}
-
-function normalizeWire(value: unknown): WireEntry[] {
-  if (Array.isArray(value)) return value as WireEntry[];
-  if (value && typeof value === 'object') {
-    const record = value as { entries?: unknown; wireLog?: unknown; log?: unknown };
-    return normalizeWire(record.entries ?? record.wireLog ?? record.log);
-  }
-  return [];
 }
 
 function readSnapshot(value: unknown) {
@@ -204,6 +232,8 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   const wireToggle = get<HTMLButtonElement>('[data-wire-toggle]');
   const feed = get<HTMLOListElement>('[data-feed]');
   const actionButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-action]'));
+  const triggerButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-trigger]'));
+  const stations = Array.from(scene.querySelectorAll<SVGGElement>('.station'));
   const primary = get<HTMLButtonElement>('[data-counter-primary]');
   const reset = get<HTMLButtonElement>('[data-action="reset"]');
   const cancelReset = get<HTMLButtonElement>('[data-cancel-reset]');
@@ -219,6 +249,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   let wireKey: string | undefined;
   let wireEntries: WireEntry[] = [];
   let wireLogCursor = 0;
+  let wireBoot: string | undefined;
   let resetArmed = false;
   let primaryKey = '';
   let previousStateKey = '';
@@ -261,27 +292,47 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
 
   function paintWire(entries: WireEntry[]) {
     wireEntries = entries;
-    const rows = entries.filter(row => heartbeat.checked || !row.quiet).sort((a, b) => b.cursor - a.cursor).slice(0, 60);
+    const rows = entries.filter(row => heartbeat.checked || !row.quiet);
     const key = rows.map(row => `${row.cursor}:${row.time}`).join(',');
     if (key === wireKey) return;
     wireKey = key;
     set('[data-wire-count]', String(rows.length));
     const target = get('[data-wire]');
-    const open = new Set(Array.from(target.querySelectorAll<HTMLDetailsElement>('details[open]'), row => row.dataset.wireId));
-    target.innerHTML = rows.length ? rows.map(row => {
+    if (!rows.length) {
+      target.innerHTML = '<p class="empty-message">No traffic yet</p>';
+      return;
+    }
+    target.querySelector('.empty-message')?.remove();
+    const displayed = new Map(Array.from(target.querySelectorAll<HTMLDetailsElement>('.wire-row'), row => [row.dataset.wireId, row]));
+    let next = target.firstElementChild;
+    for (const row of rows) {
       const rowId = `${row.cursor}:${row.time}`;
-      const payload = JSON.stringify(row.payload ?? row, null, 2);
-      const error = (row.payload as { isError?: boolean } | undefined)?.isError === true;
-      return `<details class="wire-row" data-wire-id="${escapeHtml(rowId)}"${error ? ' data-error="true"' : ''}${open.has(rowId) ? ' open' : ''}><summary>
-        <span class="wire-direction">${escapeHtml(row.direction)}</span><code>${escapeHtml(row.method)}</code><span class="wire-summary">${escapeHtml(row.summary)}</span><time>${timeLabel(row.time)}</time>
-        </summary><pre>${escapeHtml(payload)}</pre></details>`;
-    }).join('') : '<p class="empty-message">No traffic yet</p>';
+      let node = displayed.get(rowId);
+      if (node) displayed.delete(rowId);
+      else {
+        node = document.createElement('details');
+        node.className = 'wire-row';
+        node.dataset.wireId = rowId;
+        if ((row.payload as { isError?: boolean } | undefined)?.isError === true) node.dataset.error = 'true';
+        node.innerHTML = `<summary><span class="wire-direction">${escapeHtml(row.direction)}</span><code>${escapeHtml(row.method)}</code><span class="wire-summary">${escapeHtml(row.summary)}</span><time>${timeLabel(row.time)}</time></summary>
+          <pre>${escapeHtml(JSON.stringify(row.payload ?? row, null, 2))}</pre>`;
+      }
+      if (node === next) next = next.nextElementSibling;
+      else target.insertBefore(node, next);
+    }
+    for (const node of displayed.values()) node.remove();
   }
 
   function syncControls() {
     const expired = Boolean(snapshot && snapshot.remainingMs <= 0);
     const available = Boolean(snapshot) && !expired && !busy;
     actionButtons.forEach(button => { button.disabled = !available; });
+    triggerButtons.forEach(button => { button.disabled = !available; });
+    stations.forEach(station => {
+      const active = available && ['processing', 'ready'].includes(station.dataset.status ?? '');
+      station.setAttribute('aria-disabled', String(!active));
+      station.setAttribute('tabindex', active ? '0' : '-1');
+    });
     reset.disabled = !snapshot || busy;
     cancelReset.hidden = !resetArmed;
     const resetLabel = resetArmed ? 'Confirm reset' : 'Reset score';
@@ -300,6 +351,9 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       primaryKey = label;
     }
     primary.dataset.primaryAction = primaryAction;
+    primary.title = primaryAction === 'bell' ? 'Seats a customer at a free dock · fires postoffice.customer' : '';
+    if (primaryAction === 'bell') primary.dataset.eventAccent = 'postoffice.customer';
+    else delete primary.dataset.eventAccent;
     primary.disabled = !snapshot || busy || (!expired && !snapshot.open && snapshot.standIn);
     const standInSeconds = Math.ceil((snapshot?.standInRemainingMs ?? 0) / 1000);
     get('.stand-in-line').hidden = !standInSeconds || expired;
@@ -326,9 +380,20 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   }
 
   function paint(state: OfficeSnapshot) {
-    const recent = snapshot ? state.events.filter(event => event.cursor > eventCursor).sort((a, b) => b.cursor - a.cursor) : [];
+    if (snapshot && state.boot && snapshot.boot !== state.boot) {
+      eventCursor = 0;
+      pushCursor = 0;
+      previousStateKey = '';
+      feedItems.clear();
+      feed.replaceChildren();
+      effects.reset();
+      snapshot = undefined;
+    }
+    if (state.boot && wireBoot !== state.boot) resetWire(state.boot);
+    const recent = snapshot ? state.events.filter(event => event.cursor > eventCursor) : [];
     const deliveries = state.wireLog.filter(entry =>
-      entry.cursor > pushCursor && entry.method === 'notifications/events/event');
+      entry.cursor > pushCursor && (entry.method === 'notifications/events/event'
+        || (entry.method === 'webhook' && (entry.payload as { phase?: string })?.phase === 'delivered')));
     const pushedIds = new Set(deliveries.map(entry => (entry.payload as { eventId?: unknown } | undefined)?.eventId));
     const pushed = snapshot ? state.events.filter(event => pushedIds.has(event.id)) : [];
     pushCursor = Math.max(pushCursor, ...deliveries.map(entry => entry.cursor));
@@ -337,8 +402,14 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
 
     const roomStatus = state.remainingMs <= 0 ? 'closed' : state.open ? 'open' : 'standby';
     get('.room-status').dataset.status = roomStatus;
-    const streamLabel = roomStatus === 'open' && state.streams ? ` · ${state.streams} ${state.streams === 1 ? 'stream' : 'streams'}` : '';
-    set('[data-room-status]', (roomStatus === 'open' ? 'OPEN' : 'STANDBY') + streamLabel);
+    get('.room-status').removeAttribute('title');
+    const webhookCount = (state.subscriptions ?? []).reduce((total, entry) => total + entry.webhooks, 0);
+    const transports = [
+      state.streams ? `${state.streams} ${state.streams === 1 ? 'stream' : 'streams'}` : '',
+      webhookCount ? `${webhookCount} ${webhookCount === 1 ? 'webhook' : 'webhooks'}` : '',
+    ].filter(Boolean);
+    set('[data-room-status]', roomStatus === 'open' ? ['OPEN', transports.join(', ')].filter(Boolean).join(' · ')
+      : roomStatus === 'closed' ? 'CLOSED' : 'STANDBY');
     for (const channel of eventChannels) {
       const delivery = state.subscriptions?.find(entry => entry.name === channel);
       const card = get(`[data-event-card="${channel}"]`);
@@ -361,7 +432,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       paintFeed(state);
       previousStateKey = stateKey;
     }
-    paintWire(drawer.hidden ? state.wireLog : mergeWire(state.wireLog));
+    paintWire(mergeWire(state.wireLog));
     syncControls();
   }
 
@@ -384,15 +455,26 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
     return [...combined.values()].sort((a, b) => b.cursor - a.cursor).slice(0, 300);
   }
 
+  function resetWire(boot: string) {
+    wireBoot = boot;
+    wireLogCursor = 0;
+    wireKey = undefined;
+    get('[data-wire]').replaceChildren();
+    paintWire([]);
+  }
+
   async function refreshWire(signal?: AbortSignal) {
     if (drawer.hidden) return;
-    if (wireLogCursor && wireEntries[0]?.cursor === wireLogCursor) return;
-    const data = await request(`log?cursor=${wireLogCursor}`, { signal });
+    const query = new URLSearchParams({ cursor: String(wireLogCursor), boot: wireBoot ?? '' });
+    const data = await request(`log?${query}`, { signal }) as { boot: string; cursor: number; entries: WireEntry[] };
     if (signal?.aborted || drawer.hidden) return;
-    if (data && typeof data === 'object' && 'cursor' in data && typeof data.cursor === 'number') {
-      wireLogCursor = Math.max(wireLogCursor, data.cursor);
+    if (typeof data?.boot !== 'string' || typeof data.cursor !== 'number' || !Array.isArray(data.entries)) {
+      throw new Error('The office returned an unexpected wire log.');
     }
-    paintWire(mergeWire(normalizeWire(data)));
+    if (wireBoot !== data.boot) resetWire(data.boot);
+    wireLogCursor = data.cursor;
+    paintWire(mergeWire(data.entries));
+    get('[data-wire-error]').hidden = true;
   }
 
   function queueRefresh(delay = 1000) {
@@ -410,18 +492,26 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       if (!state || state.room !== options.room) throw new Error('The office returned an unexpected room state.');
       if (index !== latestRequest) return;
       paint(state);
-      await refreshWire(controller.signal).catch(() => {});
-    } catch {
-      if (!controller.signal.aborted && !lifetime.signal.aborted) {
-        set('[data-room-status]', snapshot ? 'Reconnecting…' : 'Office unavailable');
-        get('.room-status').dataset.status = 'standby';
+      await refreshWire(controller.signal).catch(error => {
+        if (controller.signal.aborted || lifetime.signal.aborted || drawer.hidden) return;
+        const status = get('[data-wire-error]');
+        status.textContent = error.message;
+        status.hidden = false;
+      });
+    } catch (error) {
+      if (!controller.signal.aborted && !lifetime.signal.aborted && index === latestRequest) {
+        const message = error instanceof Error ? error.message : 'The office could not be reached.';
+        set('[data-room-status]', snapshot ? 'Reconnecting…' : message);
+        const status = get('.room-status');
+        status.title = message;
+        status.dataset.status = 'standby';
       }
     } finally {
       if (index === latestRequest) queueRefresh();
     }
   }
 
-  async function act(action: Action, happening?: Happening) {
+  async function act(action: Action, body: object = {}) {
     if (busy || !snapshot || (snapshot.remainingMs <= 0 && action !== 'reset')) return;
     busy = true;
     if (action === 'reset') cancelResetPrompt();
@@ -432,7 +522,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       const value = await request(action, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(action === 'happening' ? { type: happening } : action === 'stand-in' ? { enabled: !snapshot.standIn } : {}),
+        body: JSON.stringify(action === 'stand-in' ? { enabled: !snapshot.standIn } : body),
       });
       if (action === 'reset') notify('Shift reset.');
       const state = readSnapshot(value);
@@ -444,6 +534,15 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       syncControls();
       queueRefresh(0);
     }
+  }
+
+  function triggerEvent(trigger: EventTrigger) {
+    void act('trigger', trigger);
+  }
+
+  function advanceStation(station: Element) {
+    if (station.getAttribute('aria-disabled') === 'true') return;
+    triggerEvent({ event: 'sorting.timer', kind: station.getAttribute('data-status') === 'ready' ? 'jammed' : 'ready', station: station.id });
   }
 
   function selectTab(id: string, focus = false) {
@@ -458,14 +557,17 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   }
 
   root.addEventListener('click', event => {
-    const target = (event.target as Element).closest<HTMLElement>('[data-action], [data-copy], [data-tab], [data-display], [data-open-link], [data-counter-primary], [data-cancel-reset], .scene-bell');
+    const target = (event.target as Element).closest<HTMLElement>('[data-trigger], .station, [data-action], [data-copy], [data-tab], [data-display], [data-open-link], [data-counter-primary], [data-cancel-reset], .scene-bell');
     if (!target) return;
     if (target.hasAttribute('data-cancel-reset')) {
       cancelResetPrompt();
       reset.focus();
-    } else if (target.dataset.action === 'reset' || target.dataset.primaryAction === 'reset') requestReset();
+    } else if (target.dataset.trigger) {
+      triggerEvent({ event: target.closest<HTMLElement>('[data-event-card]')!.dataset.eventCard, kind: target.dataset.trigger } as EventTrigger);
+    } else if (target.classList.contains('station')) advanceStation(target);
+    else if (target.dataset.action === 'reset' || target.dataset.primaryAction === 'reset') requestReset();
     else if (target.dataset.primaryAction) void act(target.dataset.primaryAction as Action);
-    else if (target.dataset.action) void act(target.dataset.action as Action, target.dataset.happening as Happening | undefined);
+    else if (target.dataset.action) void act(target.dataset.action as Action, { type: target.dataset.happening });
     else if (target.classList.contains('scene-bell')) void act('bell');
     else if (target.dataset.tab) selectTab(target.dataset.tab);
     else if (target.dataset.copy) {
@@ -488,6 +590,11 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       void act('bell');
       return;
     }
+    if (target.classList.contains('station') && [' ', 'Enter'].includes(event.key)) {
+      event.preventDefault();
+      advanceStation(target);
+      return;
+    }
     const index = tabs.findIndex(tab => target.id === `connect-tab-${tab.id}`);
     if (index < 0) return;
     const next = {
@@ -504,7 +611,6 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   wireToggle.addEventListener('click', () => {
     drawer.hidden = !drawer.hidden;
     wireToggle.setAttribute('aria-expanded', String(!drawer.hidden));
-    wireLogCursor = 0;
     if (!drawer.hidden) queueRefresh(0);
   }, { signal: lifetime.signal });
 

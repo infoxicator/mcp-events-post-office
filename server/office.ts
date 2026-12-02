@@ -6,6 +6,10 @@ export type OfficeEventName = (typeof EVENT_NAMES)[number];
 export type StationKind = 'scale' | 'press' | 'chute';
 export type StationStatus = 'idle' | 'processing' | 'ready' | 'jammed';
 export type Happening = 'goose' | 'rush' | 'rain' | 'flicker' | 'knock';
+export type EventTrigger =
+  | { event: 'postoffice.customer'; kind: 'arrived' | 'grumbling' | 'left' }
+  | { event: 'sorting.timer'; kind: 'ready' | 'jammed'; station?: string }
+  | { event: 'street.happening'; kind: Exclude<Happening, 'knock'> | 'moths' };
 
 export interface MailItem {
   id: string;
@@ -83,6 +87,7 @@ export interface Activity {
 }
 export interface OfficeSnapshot {
   room: string;
+  boot: string;
   open: boolean;
   night: 'late' | 'unwatched' | null;
   streams: number;
@@ -196,6 +201,7 @@ export class Room {
   #activity: Activity[] = [];
   #night: OfficeSnapshot['night'] = null;
   #rainUntil = -Infinity;
+  #moths = false;
   flickerUntil = -Infinity;
   standIn = false;
 
@@ -452,27 +458,27 @@ export class Room {
         const item = itemById(station.item)!;
         const readyAt = this.#processingDeadlines.get(station.id)!;
         station.remainingSeconds = remainingSeconds(readyAt, Math.max(now, this.flickerUntil));
-        if (now >= readyAt) {
-          station.status = 'ready';
-          station.readyAt = readyAt;
-          this.#processingDeadlines.delete(station.id);
-          station.jamRemainingSeconds = item.jam_s;
-          this.#activityLine('timer', `${item.name} is ready at ${station.id}!`, this.streamCount('sorting.timer') ? 'sorting.timer' : 'sorting.timer (not pushed)', `Ready · ${STATION_NAMES[station.id]}`);
-          this.#emit('sorting.timer', { kind: 'ready', station: station.id, item: item.id, customer_id: station.customerId });
-        }
+        if (now >= readyAt) this.#finishStation(station, item, 'ready', readyAt);
       }
       if (station.status === 'ready' && station.item && station.readyAt !== null) {
         const item = itemById(station.item)!;
         if (item.jam_s !== null) {
           station.jamRemainingSeconds = remainingSeconds(station.readyAt + item.jam_s * 1000, now);
-          if (station.jamRemainingSeconds <= 0) {
-            station.status = 'jammed';
-            this.#activityLine('timer', `${item.name} jammed at ${station.id}!`, this.streamCount('sorting.timer') ? 'sorting.timer' : 'sorting.timer (not pushed)', `Jammed · ${STATION_NAMES[station.id]}`);
-            this.#emit('sorting.timer', { kind: 'jammed', station: station.id, item: item.id, customer_id: station.customerId });
-          }
+          if (station.jamRemainingSeconds <= 0) this.#finishStation(station, item, 'jammed', now);
         }
       }
     }
+  }
+  #finishStation(station: Station, item: MailItem, status: 'ready' | 'jammed', time: number): void {
+    station.status = status;
+    station.readyAt ??= time;
+    station.remainingSeconds = 0;
+    station.jamRemainingSeconds = status === 'ready' ? item.jam_s : 0;
+    this.#processingDeadlines.delete(station.id);
+    const text = status === 'ready' ? 'is ready' : 'jammed';
+    const label = status === 'ready' ? 'Ready' : 'Jammed';
+    this.#activityLine('timer', `${item.name} ${text} at ${station.id}!`, 'sorting.timer', `${label} · ${STATION_NAMES[station.id]}`);
+    this.#emit('sorting.timer', { kind: status, station: station.id, item: item.id, customer_id: station.customerId });
   }
   #advanceCustomers(): void {
     const now = this.#lastTick;
@@ -483,7 +489,7 @@ export class Room {
         this.#removeCustomer(customer);
         this.#score.leftWaiting++;
         this.#activityLine('customer', `${customer.id} left with a grumbly hmph.`, 'left waiting');
-        this.#emit('postoffice.customer', { kind: 'left', ...eventData });
+        this.#emit('postoffice.customer', { kind: 'left', ...eventData, customer: publicCustomer(customer) });
         continue;
       }
       if (customer.patienceSeconds <= grumblePatience && !customer.grumbled) {
@@ -504,10 +510,10 @@ export class Room {
   snapshot(): OfficeSnapshot {
     this.tick();
     return clone({
-      room: this.slug, open: this.open, night: this.#night, streams: this.streams, standIn: this.standIn, clerks: this.clerks,
+      room: this.slug, boot: this.instance, open: this.open, night: this.#night, streams: this.streams, standIn: this.standIn, clerks: this.clerks,
       createdAt: this.createdAt, expiresAt: this.expiresAt, remainingMs: Math.max(0, this.expiresAt - this.#lastTick),
       customers: this.#customers.map(publicCustomer), stations: this.#stations, score: this.#score, pile: this.#score.deadLettered,
-      moths: this.#score.deadLettered >= 3, menu: ITEMS, heard: this.#heard,
+      moths: this.#moths, menu: ITEMS, heard: this.#heard,
       events: this.#events.slice(-30).reverse(), wireLog: this.#wireLog.slice(0, 60), activity: this.#activity.slice(0, 60),
       rain: this.rain, flicker: this.#lastTick < this.flickerUntil, cursor: this.#eventCursor,
     });
@@ -527,6 +533,10 @@ export class Room {
     if (this.#night) throw new Error('The post office is closed for the night.');
     const station = this.#stations.find(s => s.kind === item.station && s.status === 'idle');
     if (!station) throw new Error(`No free ${item.station} station for ${item.name}.`);
+    this.#startStation(station, item);
+    return clone(station);
+  }
+  #startStation(station: Station, item: MailItem): void {
     const busyIds = new Set(this.#stations.map(s => s.customerId));
     const customer = this.#customers.find(c => c.item === item.id && !busyIds.has(c.id));
     station.status = 'processing'; station.item = item.id; station.customerId = customer?.id ?? null;
@@ -534,7 +544,7 @@ export class Room {
     this.#processingDeadlines.set(station.id, this.#lastTick + item.process_s * 1000);
     station.remainingSeconds = item.process_s; station.jamRemainingSeconds = null;
     this.#activityLine('clerk', `${item.name} went onto ${station.id}.`, 'process()', `Sorting · ${STATION_NAMES[station.id]}`);
-    return clone(station);
+    this.#emit('sorting.timer', { kind: 'processing', station: station.id, item: item.id }, this.#lastTick, false);
   }
   dispatch(customerId: string): {customer: Customer; item: string; station: string; tip: number; score: Score} {
     this.markClerk();
@@ -549,7 +559,7 @@ export class Room {
     this.#score.dispatched++; this.#score.coins += tip;
     this.#clearStation(station);
     this.#activityLine('clerk', `${customer.id}'s ${customer.itemName} dispatched! +${tip} star coins.`, 'dispatch()', `Dispatched · ${customer.name ?? customer.id}`);
-    this.#emit('postoffice.customer', { kind: 'dispatched', customer_id: customerId, item: customer.item, tip }, this.#lastTick, false);
+    this.#emit('postoffice.customer', { kind: 'dispatched', customer: publicCustomer(customer), customer_id: customerId, item: customer.item, station: stationId, tip }, this.#lastTick, false);
     return { customer: publicCustomer(customer), item: customer.item, station: stationId, tip, score: clone(this.#score) };
   }
   #clearStation(station: Station): void {
@@ -566,13 +576,19 @@ export class Room {
     this.#score.deadLettered++;
     this.#clearStation(station);
     this.#activityLine('clerk', `${item} went into the dead-letter airlock.`, 'clear()');
+    this.#emit('sorting.timer', { kind: 'cleared', station: stationId, item }, this.#lastTick, false);
     if (this.#score.deadLettered === 3) {
-      for (const customer of this.#customers) this.#adjustPatience(customer, -15_000);
-      this.#activityLine('street', 'Space moths fluttered out of the dead-letter airlock.', 'street.happening', 'Space moths');
-      this.#emit('street.happening', { kind: 'moths', detail: 'Space moths fluttered out of the dead-letter airlock.' });
-      this.#advanceCustomers();
+      this.#releaseMoths();
     }
-    return { station: stationId, item, deadLettered: this.#score.deadLettered, moths: this.#score.deadLettered >= 3 };
+    return { station: stationId, item, deadLettered: this.#score.deadLettered, moths: this.#moths };
+  }
+  #releaseMoths(): void {
+    if (!this.#moths) for (const customer of this.#customers) this.#adjustPatience(customer, -15_000);
+    this.#moths = true;
+    const detail = 'Space moths fluttered out of the dead-letter airlock.';
+    this.#activityLine('street', detail, 'street.happening', 'Space Moths');
+    this.#emit('street.happening', { kind: 'moths', detail });
+    this.#advanceCustomers();
   }
   #adjustPatience(customer: WaitingCustomer, changeMs: number): void {
     customer.patienceUntil += changeMs;
@@ -597,9 +613,45 @@ export class Room {
     const line = { text: message, customerId: customerId ?? null, time: this.#lastTick };
     this.#heard.unshift(line); this.#heard.length = Math.min(this.#heard.length, 30);
     this.#activityLine('clerk', `“${message}”`, 'say()');
+    this.#emit('postoffice.customer', { kind: 'said' }, this.#lastTick, false);
     return { ...clone(line), soothed };
   }
-  happening(kind: Happening | string): {kind: string; detail: string; state: OfficeSnapshot} {
+  trigger(input: EventTrigger): string | undefined {
+    this.tick();
+    if (input.event === 'postoffice.customer') {
+      if (input.kind === 'arrived') {
+        if (this.#customers.length >= customerSpots) return 'All four counter spots are occupied.';
+        this.#addCustomer();
+        return;
+      }
+      const customer = input.kind === 'grumbling' ? this.#customers.find(entry => !entry.grumbled)
+        : this.#customers[0];
+      if (!customer) return input.kind === 'grumbling' && this.#customers.length
+        ? 'All waiting customers are already grumbling.' : 'Seat a customer first.';
+      customer.cheeredUntil = -Infinity;
+      customer.patienceUntil = this.#lastTick + (input.kind === 'grumbling' ? grumblePatience * 1000 : 0);
+      this.#advanceCustomers();
+      return;
+    }
+    if (input.event === 'street.happening') {
+      if (input.kind === 'moths') this.#releaseMoths();
+      else this.happening(input.kind, true);
+      return;
+    }
+    const station = input.station ? this.#stations.find(entry => entry.id === input.station)
+      : (input.kind === 'jammed' ? this.#stations.find(entry => entry.status === 'ready' && entry.kind !== 'scale') : undefined)
+        ?? this.#stations.find(entry => entry.status === 'processing' && (input.kind === 'ready' || entry.kind !== 'scale'))
+        ?? this.#stations.find(entry => entry.status === 'idle' && entry.kind === 'press')
+        ?? this.#stations.find(entry => entry.status === 'idle' && entry.kind === 'chute')
+        ?? (input.kind === 'ready' ? this.#stations.find(entry => entry.status === 'idle') : undefined);
+    if (!station) return 'No station is available for that timer event.';
+    if (input.station && (input.kind === 'ready' ? station.status !== 'processing' : station.status !== 'ready')) {
+      return 'The station timer has already moved on.';
+    }
+    if (station.status === 'idle') this.#startStation(station, ITEMS.find(item => item.station === station.kind)!);
+    this.#finishStation(station, itemById(station.item!)!, input.kind, this.#lastTick);
+  }
+  happening(kind: Happening | string, startRain = false): {kind: string; detail: string; state: OfficeSnapshot} {
     this.tick();
     let detail: string;
     let data: OfficeEvent['data'] = {};
@@ -621,13 +673,15 @@ export class Room {
         }
         break;
       }
-      case 'rain':
-        this.#rainUntil = this.rain ? -Infinity : this.#lastTick + 25_000;
-        if (this.rain) {
+      case 'rain': {
+        const raining = this.rain;
+        this.#rainUntil = raining && !startRain ? -Infinity : this.#lastTick + 25_000;
+        if (this.rain && !raining) {
           for (const customer of this.#customers) this.#adjustPatience(customer, 30_000);
         }
         detail = this.rain ? 'Meteors streaked past the viewport.' : 'The meteor shower passed.';
         break;
+      }
       case 'flicker': {
         const until = this.#lastTick + flickerDurationMs;
         for (const [stationId, deadline] of this.#processingDeadlines) {
@@ -639,6 +693,7 @@ export class Room {
       }
       case 'knock':
         detail = this.open ? 'Ding! The counter bell rang.' : 'Knock knock! The counter is on standby.';
+        data = { open: this.open };
         if (this.open && this.#customers.length < customerSpots) {
           this.#addCustomer();
         }
@@ -662,6 +717,7 @@ export class Room {
     this.#night = null;
     if (this.open) this.#scheduleFirstArrival();
     this.#rainUntil = -Infinity; this.flickerUntil = -Infinity;
+    this.#moths = false;
     this.#resetStations();
     this.#activityLine('street', 'A fresh postal shift began.', 'street.happening', 'Shift reset');
     this.#emit('street.happening', { kind: 'fresh_shift', detail: 'A fresh postal shift began. The counter is cleared.' });

@@ -13,6 +13,8 @@ const stationSlots = [
 ] as const;
 const docks = [162, 373, 587, 794];
 const jarMouth = [761, 300];
+const airlockMouth = [877, 403];
+const helmetSide = [552, 233];
 
 const stampBase = `
   <path d="M-36-5-27-23h50L36-9v9l-7 6h-65Z" fill="#4a647d"/>
@@ -61,14 +63,17 @@ const chute = `
   <path d="M-32-82q5-7 31-7 27 0 32 7 5 5 2 12-3 8-34 8-30 0-33-8-2-7 2-12Z" fill="#3b4c66"/>
   <path d="M-28-78q5-5 27-5 22 0 28 5" fill="none" stroke="#c4d1e4" stroke-width="1.8"/>
   <path d="M-10-74h20" stroke="#ff9564" stroke-width="2.5"/>
+  <path class="chute-glow" d="M-19-63H15l-3 36-25 3Z" fill="#ff9a54" stroke="none"/>
   <circle class="station-led" cx="18" cy="-74" r="2" fill="#6cebdf" stroke="none"/>`;
 const machines = [scale, plunger, handle, chute];
 
 function stationMarkup(slot: typeof stationSlots[number], index: number) {
-  return `<g id="${slot.id}" class="station" data-status="idle" transform="translate(${slot.x} ${slot.y})">
-    <title>${slot.label}</title><ellipse cy="3" rx="44" ry="7" fill="#7b94b0" stroke="none" opacity=".27"/>
+  return `<g id="${slot.id}" class="station" data-status="idle" transform="translate(${slot.x} ${slot.y})" role="button" aria-label="${slot.label}" aria-disabled="true" tabindex="-1">
+    <title>${slot.label}</title><rect class="station-hit" x="-46" y="${slot.pillY}" width="92" height="${12 - slot.pillY}" rx="14" fill="transparent" stroke="transparent"/>
+    <ellipse cy="3" rx="44" ry="7" fill="#7b94b0" stroke="none" opacity=".27"/>
     <g class="machine-art">${machines[index]}</g>
     <g class="station-item" transform="translate(-10 ${slot.itemY}) scale(.44)"><g><use class="station-mail" href="#mail-letter"/></g></g>
+    <g class="ready-sparkles" fill="#fff0a1" stroke="none"><path d="${gleam}" transform="translate(22 ${slot.itemY - 5}) scale(.62)"/><path d="${gleam}" transform="translate(-25 ${slot.itemY + 9}) scale(.43)"/></g>
     <g class="station-sparks" stroke="#ffaf66" fill="none" stroke-width="2.5"><path d="m-18-66-7-8m33 6 8-8m-3 15 11-3m-3 14 9 2"/></g>
     <g class="station-smoke" fill="#3d4055" stroke="none"><circle cx="-6" cy="-61" r="7"/><circle cx="-11" cy="-69" r="9"/><circle cx="-1" cy="-79" r="7"/></g>
     <g class="station-readout" transform="translate(-34 ${slot.pillY})">
@@ -87,7 +92,9 @@ function dockMarkup(x: number, index: number) {
     <title>Empty docking pad</title>
     <g class="visitor-slot" visibility="hidden">
       <ellipse cy="5" rx="33" ry="7" fill="#172334" fill-opacity=".38" stroke="none"/>
-      <g class="visitor" data-mood="waiting"><use class="visitor-character" href="#visitor-alien"/></g>
+      <g class="visitor" data-mood="waiting"><use class="visitor-character" href="#visitor-alien"/>
+        <path class="anger-mark" d="M-33-139q-15-17-12-5t17-8q0-9-9 2t7 2m-21-9-4-4m25 1 4-5" fill="none" stroke="#ff805f" stroke-width="3"/>
+      </g>
       <g class="visitor-order" transform="translate(${lastPad ? -55 : 38} -177)">
         <path d="M10 0h59a10 10 0 0 1 10 10v31a10 10 0 0 1-10 10${bubbleTail}H10A10 10 0 0 1 0 41V10A10 10 0 0 1 10 0Z" fill="#fff" stroke-width="2.3"/>
         <use class="visitor-mail" href="#mail-letter" transform="translate(8 8) scale(.93)"/>
@@ -121,7 +128,7 @@ const rocket = `<g class="mail-rocket">
     </g>
   </g>`;
 const shuttle = `<g class="shuttle-art"><g transform="translate(-102 173) rotate(-9)">
-    <path d="M-46-13h-14l-25 8 25 5h14m-1 7h-14l-25 7 26 6h13" fill="#ffc76d"/>
+    <path class="shuttle-flames" d="M-46-13h-14l-25 8 25 5h14m-1 7h-14l-25 7 26 6h13" fill="#ffc76d"/>
     <path d="M-33-16h-24V4h14m10-1h-24v19h20" fill="#829ebb"/>
     <path d="M-34-27h68q20 0 32 20l5 22q-2 12-14 13h-91q-12-2-12-14v-26q0-14 12-15Z" fill="#ff6c37"/>
     <path d="M-42-10q2-9 12-10h47v31h-60Z" fill="#f2f7ff"/>
@@ -186,7 +193,7 @@ const bin = `<g transform="translate(877 410)" class="airlock">
       `<g transform="translate(${x} ${y})"><g class="moth" style="--moth-delay:${i * -.66}s"><path d="M0 0q-14 3-10-8 6-5 10 8 5-14 10-8 3 11-10 8Z" fill="#81ffff"/><ellipse cy="1" rx="2" ry="4" fill="#ffda79"/></g></g>`).join('')}
   </g>
 </g>`;
-const goose = `<g class="goose-art"><g transform="translate(-105 379)">
+const goose = `<g class="goose-art"><g transform="translate(-105 379)"><g class="goose-waddle">
   <path class="goose-feet" d="m-9 20-5 11 8 1m11-12 2 13 8-1" fill="none" stroke="#ed974f" stroke-width="4"/>
   <path d="M-36 0q23 3 40-6 7-4 7-20l24 2Q42 3 23 18-12 38-36 0Z" fill="#f6fcff"/>
   <path d="M-30 3q18-1 32-6-4 21-26 15 5-2 6-5Z" fill="#d4e5f4"/>
@@ -196,8 +203,9 @@ const goose = `<g class="goose-art"><g transform="translate(-105 379)">
   <path d="M24-48l10 4m-5-1 .2 3" fill="none"/>
   <path d="M37-46q14 1 14 7l-14 2Z" fill="#ff9c4f"/>
   <use href="#mail-letter" transform="translate(39 -38) rotate(-9) scale(.52)"/>
-  <rect x="-18" y="-86" width="56" height="18" rx="7" fill="#ffb36b" stroke-width="1.6"/>
-  <text class="honk-caption" x="10" y="-73.5" text-anchor="middle">HONK!</text>
+</g>
+  <g transform="translate(14 -78)"><text class="comic-lettering goose-honk" text-anchor="middle">HONK!</text></g>
+  <g transform="translate(51 -64)"><text class="comic-lettering goose-honk-small" text-anchor="middle">honk!</text></g>
 </g></g>`;
 
 export function sceneMarkup() {
@@ -214,6 +222,9 @@ export function sceneMarkup() {
       <clipPath id="behind-counter"><path d="M0 0h960v338H726v8c-5 12-143 16-246 16s-241-4-246-16v-8H0Z"/></clipPath>
       ${mailArt}${customerArt}${astronautArt}${coin}
       <g id="crumpled-letter" stroke-width="1.5"><path d="m-11 0-4-10 6-5 8 3 8-2 7 11L4 5Z" fill="#ecf7ff"/><path d="m-8-12 8 12 7-10M0 0l11-2m-11 2-7 1" fill="none" stroke="#819db9"/></g>
+      <g class="packet-template"><path d="M-32-3h14m-21 7h26" fill="none" stroke="#71f6fa" stroke-width="2"/><g transform="translate(-16 -10) scale(.69)"><use href="#mail-zap"/></g></g>
+      <g class="coin-template"><use href="#star-coin"/></g>
+      <g class="parcel-template"><use href="#crumpled-letter"/></g>
     </defs>
 
     <image class="stage-backdrop" href="${stageBackdropUrl}" width="960" height="640" preserveAspectRatio="xMidYMid slice"/>
@@ -225,10 +236,6 @@ export function sceneMarkup() {
       ${shuttle}
     </g>
 
-    <g class="flight-layer" pointer-events="none">
-      <g class="packet-template" visibility="hidden"><g transform="translate(-16 -10) scale(.69)"><use href="#mail-zap"/></g><circle cx="17" cy="-13" r="8" fill="#ff8b48" stroke="#ffe5ab" stroke-width="1.4"/><text x="17" y="-11.7" class="honk-caption" text-anchor="middle">!</text></g>
-      <g class="coin-template" visibility="hidden"><use href="#star-coin"/></g>
-    </g>
     <g class="clerk-crowd" clip-path="url(#behind-counter)">
       <g class="extra-clerk" transform="translate(392 300) scale(.53)"><use href="#postmanaut-body"/><use href="#postmanaut-helmet"/></g>
       <g class="extra-clerk" transform="translate(560 300) scale(.53)"><use href="#postmanaut-body"/><use href="#postmanaut-helmet"/></g>
@@ -237,7 +244,7 @@ export function sceneMarkup() {
     <g class="clerk-cabin" clip-path="url(#behind-counter)">
       <g transform="translate(473 267)">
         <g class="clerk-person">
-          <use href="#postmanaut-body"/><use href="#postmanaut-helmet"/>
+          <g class="clerk-float"><use href="#postmanaut-body"/><use href="#postmanaut-helmet"/></g>
         </g>
       </g>
     </g>
@@ -254,11 +261,11 @@ export function sceneMarkup() {
       </g>
     </g>
     ${stationSlots.map(stationMarkup).join('')}${bell}${bin}${jar}
-    <g class="crowd-badge" transform="translate(473 180)"><rect x="-70" y="-10" width="140" height="20" rx="10" fill="#242b41" stroke="#ff9e61" stroke-width="1.25"/><text y=".5" text-anchor="middle" class="effect-caption">Too many clerks!</text></g>
-    <g class="clerk-line" visibility="hidden" transform="translate(473 193)"><title></title><path d="M-91-48H94q12 0 12 12v23q0 12-12 12H20L6 10 3-1h-94q-12 0-12-12v-23q0-12 12-12Z" fill="#fff"/><text text-anchor="middle" y="-31"></text><text text-anchor="middle" y="-13"></text></g>
     ${docks.map(dockMarkup).join('')}${goose}
     <rect class="power-shade" width="960" height="640" fill="#0c1222" opacity=".43" stroke="none" pointer-events="none"/>
-    <g class="power-badge" transform="translate(480 91)"><rect x="-43" y="-12" width="86" height="24" rx="11" fill="#17283c" stroke="#ffbe73" stroke-width="1.5"/><text class="effect-caption" y="1" text-anchor="middle">BZZT!</text></g>
+    <g class="clerk-sweat" transform="translate(525 251)" pointer-events="none"><path d="M0-12Q13 1 6 6T-3 2Q-4-1 0-12Z" fill="#78eaff" stroke-width="1.5"/></g>
+    <g class="clerk-line" visibility="hidden" transform="translate(473 199)"><title></title><g class="speech-bubble"><path d="M-91-48H94q12 0 12 12v23q0 12-12 12H20L6 10 3-1h-94q-12 0-12-12v-23q0-12 12-12Z" fill="#fff"/><text text-anchor="middle" y="-31"></text><text text-anchor="middle" y="-13"></text></g></g>
+    <g class="flight-layer" pointer-events="none" aria-hidden="true"></g>
   </svg>`;
 }
 
@@ -305,8 +312,46 @@ function stationTime(station?: Station) {
 
 export function sceneEffects(svg: SVGSVGElement) {
   const active = new Map<Element, Map<string, number>>();
-  const temporary = new Set<Element>();
+  const temporary = new Map<Element, number>();
   const flights = new Map<Animation, Element>();
+  const layer = svg.querySelector('.flight-layer')!;
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+  function removeAfter(element: Element, className: string, duration: number) {
+    element.classList.add(className);
+    const timer = window.setTimeout(() => {
+      temporary.delete(element);
+      element.remove();
+    }, duration);
+    temporary.set(element, timer);
+  }
+
+  function lettering(label: string, color: string) {
+    const node = document.createElementNS(svg.namespaceURI, 'text');
+    node.classList.add('comic-lettering');
+    node.setAttribute('text-anchor', 'middle');
+    node.setAttribute('fill', color);
+    node.textContent = label;
+    return node;
+  }
+
+  function reset() {
+    for (const [node, timers] of active) {
+      for (const [name, timer] of timers) {
+        clearTimeout(timer);
+        node.classList.remove(name);
+      }
+    }
+    for (const [node, timer] of temporary) { clearTimeout(timer); node.remove(); }
+    for (const [flight, node] of flights) { flight.cancel(); node.remove(); }
+    active.clear();
+    temporary.clear();
+    flights.clear();
+    delete svg.dataset.painted;
+    delete svg.dataset.clerks;
+    svg.classList.remove('is-open');
+    for (const slot of svg.querySelectorAll<SVGGElement>('.customer-slot')) delete slot.dataset.customer;
+  }
 
   return {
     replay(element: Element, className: string, duration: number) {
@@ -322,37 +367,53 @@ export function sceneEffects(svg: SVGSVGElement) {
       }, duration));
       active.set(element, timers);
     },
-    removeAfter(element: Element, className: string, duration: number) {
-      temporary.add(element);
-      element.classList.add(className);
-      const timer = window.setTimeout(() => {
-        temporary.delete(element);
-        active.delete(element);
-        element.remove();
-      }, duration);
-      active.set(element, new Map([[className, timer]]));
+    removeAfter,
+    pop(label: string, [x, y]: number[], color = '#ffb57d', delay = 0) {
+      const position = document.createElementNS(svg.namespaceURI, 'g');
+      if (label === '!') {
+        const previous = layer.querySelector('.wake-callout');
+        if (previous) {
+          clearTimeout(temporary.get(previous));
+          temporary.delete(previous);
+          previous.remove();
+        }
+        position.classList.add('wake-callout');
+      }
+      position.setAttribute('transform', `translate(${x} ${y})`);
+      const node = lettering(label, color);
+      node.setAttribute('style', `--pop-delay: ${reducedMotion.matches ? 0 : delay}ms`);
+      position.append(node);
+      layer.append(position);
+      removeAfter(position, 'comic-pop', 1180 + delay);
     },
-    fly(template: string, start: number[], end: number[], delay = 0) {
-      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-      const shot = svg.querySelector(template)!.cloneNode(true) as SVGGElement;
-      svg.querySelector('.flight-layer')!.append(shot);
-      const transform = (x: number, y: number, angle: number) => `translate(${x}px, ${y}px) rotate(${angle}deg)`;
-      const flight = shot.animate([
-        { visibility: 'visible', transform: transform(start[0], start[1], -16), opacity: .8 },
-        { visibility: 'visible', transform: transform((start[0] + end[0]) / 2, Math.min(start[1], end[1]) - 44, 13), opacity: 1, offset: .62 },
-        { visibility: 'visible', transform: transform(end[0], end[1], 0), opacity: .25 },
-      ], { duration: 580, easing: 'ease-out', delay });
+    fly(kind: 'packet' | 'coin' | 'parcel', start: number[], end: number[], {
+      delay = 0, label, land,
+    }: { delay?: number; label?: string; land?: () => void } = {}) {
+      if (reducedMotion.matches) { land?.(); return; }
+      const shot = svg.querySelector(`.${kind}-template`)!.cloneNode(true) as SVGGElement;
+      shot.dataset.flight = kind;
+      shot.setAttribute('visibility', 'hidden');
+      if (label) {
+        const node = lettering(label, '#ffe079');
+        node.setAttribute('y', '-17');
+        shot.append(node);
+      }
+      layer.append(shot);
+      const flight = shot.animate(Array.from({ length: 11 }, (_, i) => {
+        const t = i / 10;
+        const x = start[0] + (end[0] - start[0]) * t;
+        const y = start[1] + (end[1] - start[1]) * t - 340 * t * (1 - t);
+        return { visibility: 'visible', transform: `translate(${x}px, ${y}px) rotate(${-16 + 28 * t}deg)` };
+      }), { duration: 630, easing: 'ease-in-out', delay });
       flights.set(flight, shot);
-      flight.onfinish = () => { shot.remove(); flights.delete(flight); };
+      flight.onfinish = () => {
+        shot.remove();
+        flights.delete(flight);
+        land?.();
+      };
     },
-    dispose() {
-      for (const timers of active.values()) for (const timer of timers.values()) clearTimeout(timer);
-      for (const node of temporary) node.remove();
-      for (const [flight, node] of flights) { flight.cancel(); node.remove(); }
-      active.clear();
-      temporary.clear();
-      flights.clear();
-    },
+    reset,
+    dispose: reset,
   };
 }
 
@@ -367,22 +428,21 @@ export function paintScene(
     if (customer) waiting.delete(customer.id);
     return customer;
   });
-  const locateCustomer = (id: unknown) => slots.findIndex(slot => slot.dataset.customer === id);
+  const knownDocks = new Map(slots.map((slot, index) => [slot.dataset.customer, index]));
   const animate = (selector: string, className: string, duration: number) =>
     effects?.replay(svg.querySelector(selector)!, className, duration);
+  const pop = (label: string, position: number[], color?: string, delay?: number) =>
+    effects?.pop(label, position, color, delay);
 
+  if (state?.open && !svg.classList.contains('is-open')) pop('OPEN!', [473, 185], '#9af9ec');
+  if (state?.open && state.clerks > 1 && Number(svg.dataset.clerks ?? 0) <= 1) {
+    pop('TOO MANY CLERKS!', [467, 182], '#ffd597', 330);
+  }
   svg.dataset.clerks = String(Math.min(state?.clerks ?? 0, 4));
   svg.classList.toggle('is-open', Boolean(state?.open));
   svg.classList.toggle('is-raining', Boolean(state?.rain));
   svg.classList.toggle('is-flickering', Boolean(state?.flicker));
   svg.classList.toggle('has-moths', Boolean(state?.moths));
-
-  const latestAction = state?.activity.find(item => ['process()', 'dispatch()', 'clear()'].includes(item.chip ?? ''));
-  const actionId = String(latestAction?.id ?? '');
-  if (svg.dataset.clerkAction !== undefined && actionId && svg.dataset.clerkAction !== actionId) {
-    animate('.clerk-person', 'clerk-hop', 480);
-  }
-  svg.dataset.clerkAction = actionId;
 
   svg.querySelectorAll<SVGGElement>('.station').forEach((group, i) => {
     const station = state?.stations.find(item => item.id === stationSlots[i].id);
@@ -393,7 +453,9 @@ export function paintScene(
     group.querySelector('.station-mail')!.setAttribute('href', `#${mailSymbol(item?.id)}`);
     const jamClock = station?.status === 'ready' && station.jamRemainingSeconds !== null
       ? ` · Jams in ${station.jamRemainingSeconds}s` : '';
-    setText(group, 'title', `${stationSlots[i].label} · ${time}${item ? ` · ${item.name}` : ''}${jamClock}`);
+    const hint = station?.status === 'processing' ? ' · Click to finish timer · fires sorting.timer'
+      : station?.status === 'ready' ? ' · Click to jam timer · fires sorting.timer' : '';
+    setText(group, 'title', `${stationSlots[i].label} · ${time}${item ? ` · ${item.name}` : ''}${jamClock}${hint}`);
     let progress = 0;
     if (station?.status === 'processing' && item) progress = 1 - station.remainingSeconds / item.process_s;
     if (station?.status === 'ready') progress = item?.jam_s ? (station.jamRemainingSeconds ?? 0) / item.jam_s : 1;
@@ -402,29 +464,20 @@ export function paintScene(
   });
 
   for (const event of recent) {
-    if (event.name === 'street.happening') {
-      switch (event.data.kind) {
-        case 'goose': animate('.goose-art', 'in-motion', 2600); break;
-        case 'rush': animate('.shuttle-art', 'in-motion', 2400); break;
-        case 'knock': animate('.scene-bell', 'in-motion', 600); break;
-        case 'flicker': animate('.power-shade', 'in-motion', 3100); break;
-      }
-    }
-    const kind = event.data.kind;
-    if (event.name !== 'postoffice.customer' || (kind !== 'left' && kind !== 'dispatched')) continue;
-    const departure = locateCustomer(event.data.customer_id);
-    if (departure < 0 || !effects) continue;
-    const character = slots[departure].querySelector('.visitor')!.cloneNode(true) as SVGGElement;
+    if (!effects || event.name !== 'postoffice.customer' || !['left', 'dispatched'].includes(String(event.data.kind))) continue;
+    const customer = event.data.customer as Customer | undefined;
+    const previousDock = knownDocks.get(String(event.data.customer_id));
+    const dock = previousDock ?? (customer ? preferredDocks.indexOf(customerArchetype(customer)) : undefined);
+    if (dock === undefined) continue;
+    knownDocks.set(String(event.data.customer_id), dock);
+    const character = slots[dock].querySelector('.visitor')!.cloneNode(true) as SVGGElement;
+    if (customer) character.querySelector('use')!.setAttribute('href', `#visitor-${customerArchetype(customer)}`);
     character.classList.add('departing-visitor');
-    character.dataset.mood = kind === 'dispatched' ? 'happy' : 'grumbling';
+    const dispatched = event.data.kind === 'dispatched';
+    character.dataset.mood = dispatched ? 'happy' : 'grumbling';
     character.setAttribute('aria-hidden', 'true');
-    slots[departure].append(character);
-    effects.removeAfter(character, kind === 'dispatched' ? 'happy-exit' : 'grumpy-exit', 680);
-    if (kind === 'dispatched') {
-      for (let i = 0; i < Math.min(Number(event.data.tip) || 1, 3); i++) {
-        effects.fly('.coin-template', [docks[departure], 501], jarMouth, i * 95);
-      }
-    }
+    slots[dock].append(character);
+    effects.removeAfter(character, dispatched ? 'happy-exit' : 'grumpy-exit', 680);
   }
 
   for (const customer of waiting.values()) {
@@ -438,23 +491,89 @@ export function paintScene(
     if (customer) waiting.delete(customer.id);
     const arrived = customer && slot.dataset.customer !== customer.id && Boolean(svg.dataset.painted);
     paintCustomer(slot, customer);
+    if (customer) knownDocks.set(customer.id, i);
     if (arrived) effects?.replay(slot, 'arriving', 440);
   });
   if (state) svg.dataset.painted = 'true';
 
+  const customerX = (event: OfficeEvent) => {
+    const customer = event.data.customer as Customer | undefined;
+    const dock = knownDocks.get(String(event.data.customer_id))
+      ?? (customer ? preferredDocks.indexOf(customerArchetype(customer)) : -1);
+    return docks[dock] ?? 353;
+  };
+  for (const event of [...recent].reverse()) {
+    const kind = event.data.kind;
+    if (event.name === 'street.happening') {
+      switch (kind) {
+        case 'goose': animate('.goose-art', 'in-motion', 2600); break;
+        case 'rush':
+          animate('.shuttle-art', 'in-motion', 2400);
+          pop('BEEP BEEP!', [343, 153], '#a6f5ff', 710);
+          break;
+        case 'knock':
+          animate('.scene-bell', 'in-motion', 600);
+          pop(event.data.open ? 'DING!' : 'KNOCK KNOCK', [177, 308]);
+          break;
+        case 'flicker':
+          animate('.power-shade', 'in-motion', 2800);
+          pop('BZZT!', [480, 128], '#ffdf87');
+          break;
+        case 'moths': pop('BZZZ!', [877, 337], '#a6f5ff'); break;
+        case 'fresh_shift': pop('FRESH SHIFT!', [473, 172], '#a6f5ff'); break;
+      }
+    } else if (event.name === 'sorting.timer') {
+      const station = stationSlots.find(slot => slot.id === event.data.station);
+      if (!station) continue;
+      const mark = [station.x, station.y + station.pillY - 13];
+      switch (kind) {
+        case 'processing':
+          animate('.clerk-person', 'clerk-hop', 480);
+          pop(station.id === 'scale' ? 'SCAN!' : station.id === 'chute' ? 'LAUNCH!' : 'STAMP!', mark);
+          break;
+        case 'ready':
+          animate('.scene-bell', 'in-motion', 600);
+          pop('DING!', [station.x - 30, mark[1] - 33], '#a6f5ff');
+          break;
+        case 'jammed': pop('OH NO!', [station.x - 30, mark[1] - 33], '#ff967b'); break;
+        case 'cleared':
+          animate('.clerk-person', 'clerk-hop', 480);
+          pop('WHOOSH!', mark, '#a6f5ff');
+          effects?.fly('parcel', [station.x, station.y + station.itemY], airlockMouth, {
+            land: () => pop('CLINK!', [875, 379], '#ffe079'),
+          });
+          break;
+      }
+    } else if (kind === 'left' || kind === 'grumbling') {
+      pop('HMPH.', [customerX(event), 425], '#ff967b');
+    } else if (kind === 'dispatched') {
+      const x = customerX(event);
+      animate('.clerk-person', 'clerk-hop', 480);
+      pop(String(event.data.station).startsWith('press') ? 'STAMPED!' : 'SENT!', [x, 425], '#a6f5ff');
+      effects?.fly('coin', [x, 501], jarMouth, {
+        label: `+${event.data.tip}`,
+        land: () => animate('.jar-art', 'coin-drop', 650),
+      });
+    } else if (kind === 'said') {
+      animate('.clerk-person', 'clerk-hop', 480);
+      animate('.speech-bubble', 'speech-pop', 420);
+    }
+  }
+
   pushed.slice(0, 12).reverse().forEach((event, index) => {
     const station = stationSlots.find(slot => slot.id === event.data.station);
-    const customerId = event.data.customer_id ?? (event.data.customer as { id?: string } | undefined)?.id;
-    const dock = locateCustomer(customerId);
     const start = event.name === 'street.happening' ? [806, 165]
-      : station ? [station.x, station.y + station.pillY] : [docks[dock] ?? 353, 472];
-    effects?.fly('.packet-template', start, [473, 267], index * 75);
+      : station ? [station.x, station.y + station.pillY] : [customerX(event), 472];
+    effects?.fly('packet', start, helmetSide, {
+      delay: index * 75,
+      land: () => {
+        animate('.clerk-person', 'clerk-wake', 420);
+        pop('!', [helmetSide[0] + 8, helmetSide[1] - 10], '#ffcb82');
+      },
+    });
   });
 
-  const previousCoins = Number(svg.dataset.coins ?? 0);
   const coins = state?.score.coins ?? 0;
-  if (coins > previousCoins && effects) animate('.jar-art', 'coin-drop', 650);
-  svg.dataset.coins = String(coins);
   svg.querySelector('.jar-floating-coin')!.setAttribute('visibility', coins ? 'visible' : 'hidden');
   svg.querySelectorAll('.jar-coins use').forEach((element, index) => {
     element.setAttribute('visibility', index < coins ? 'visible' : 'hidden');

@@ -22,7 +22,7 @@ export const subscribeInput = replayInput.extend({
   delivery: z.object({ mode: z.string().optional(), url: z.string().max(2048), secret: z.string().max(100) }),
   ttlMs: z.number().int().positive().nullish(),
 });
-export const unsubscribeInput = base.extend({ delivery: z.object({ url: z.string().max(2048) }) });
+export const unsubscribeInput = base.extend({ delivery: z.object({ mode: z.literal('webhook').optional(), url: z.string().max(2048) }) });
 
 const eventDetails = {
   'postoffice.customer': {
@@ -46,11 +46,11 @@ const eventDetails = {
   },
 };
 
-export function eventDefinitions(scoped: boolean) {
+export function eventDefinitions(scoped: boolean, webhookOnly = false) {
   return EVENT_NAMES.map(name => ({
     name,
     description: eventDetails[name].description,
-    delivery: ['poll', 'push', 'webhook'],
+    delivery: webhookOnly ? ['webhook'] : ['poll', 'push', 'webhook'],
     inputSchema: z.toJSONSchema(scoped ? optionalFilter : filter),
     payloadSchema: { type: 'object', properties: eventDetails[name].payload },
   }));
@@ -221,15 +221,16 @@ export class RoomEvents {
       'X-Accel-Buffering': 'no',
     });
     const frame = (body: object) => {
-      if (closed || res.destroyed || res.writableEnded) return;
+      if (closed || res.destroyed || res.writableEnded) return false;
       if (res.writableLength > 1024 * 1024) {
         res.destroy();
-        return;
+        return false;
       }
       res.write(`event: message\ndata: ${JSON.stringify(body)}\n\n`);
+      return true;
     };
     const notify = (kind: string, params: Record<string, unknown>, quiet = false) => {
-      frame({ jsonrpc: '2.0', method: `notifications/events/${kind}`, params: { ...params, _meta } });
+      if (!frame({ jsonrpc: '2.0', method: `notifications/events/${kind}`, params: { ...params, _meta } })) return;
       clearTimeout(timer);
       timer = setTimeout(() => notify('heartbeat', { cursor: this.cursor(this.room.deliveryCursor(name)) }, true), heartbeatMs);
       timer.unref();

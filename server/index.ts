@@ -22,8 +22,14 @@ const transportHeaders = [
   'Authorization', 'Content-Type', 'Last-Event-ID', 'Mcp-Method', 'Mcp-Name', 'Mcp-Protocol-Version', 'Mcp-Session-Id',
   'X-Post-Office-Clerk',
 ];
-const eventMethods = new Set(['events/list', 'events/poll', 'events/stream', 'events/subscribe', 'events/unsubscribe']);
+const legacyEventMethods = new Set(['events/list', 'events/subscribe', 'events/unsubscribe']);
+const eventMethods = new Set([...legacyEventMethods, 'events/poll', 'events/stream']);
 const happeningInput = z.enum(['goose', 'rush', 'rain', 'flicker', 'knock']);
+const triggerInput = z.discriminatedUnion('event', [
+  z.strictObject({ event: z.literal('postoffice.customer'), kind: z.enum(['arrived', 'grumbling', 'left']) }),
+  z.strictObject({ event: z.literal('sorting.timer'), kind: z.enum(['ready', 'jammed']), station: z.enum(['scale', 'press-1', 'press-2', 'chute']).optional() }),
+  z.strictObject({ event: z.literal('street.happening'), kind: z.enum(['goose', 'rush', 'rain', 'flicker', 'moths']) }),
+]);
 const mediaTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp',
@@ -38,6 +44,7 @@ interface OfficeOptions {
   host?: string;
   port?: number;
   publicOrigin?: string;
+  fallbackOrigin?: string;
   production?: boolean;
   html?: () => Promise<string>;
   now?: () => number;
@@ -85,17 +92,17 @@ function isLoopback(hostname: string) {
   return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostname);
 }
 
-function cors(req: IncomingMessage, res: ServerResponse, local: URL, origin: URL) {
-  const host = URL.parse(`http://${req.headers.host ?? ''}`);
-  const localHost = host && isLoopback(host.hostname) && host.port === local.port;
-  if (!localHost && host?.host !== origin.host && host?.host !== local.host) throw new HttpError(403, 'Invalid Host header.');
-  const value = req.headers.origin;
-  if (!value) return;
-  const source = URL.parse(value);
-  const localOrigin = source?.protocol === 'http:' && isLoopback(source.hostname);
-  if (origin.origin === local.origin && value !== local.origin && !localOrigin) throw new HttpError(403, 'Invalid request origin.');
-  res.setHeader('Access-Control-Allow-Origin', origin.origin === local.origin ? value : '*');
-  res.setHeader('Vary', 'Origin');
+function firstHeader(value: string | string[] | undefined) {
+  return (Array.isArray(value) ? value[0] : value)?.split(',', 1)[0].trim();
+}
+
+function originForHost(protocol: string, host?: string) {
+  if (!host || /[\s/@?#\\%]/.test(host)) return undefined;
+  return URL.parse(`${protocol}://${host}`) ?? undefined;
+}
+
+function cors(res: ServerResponse) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', transportHeaders.join(', '));
   res.setHeader('Access-Control-Expose-Headers', 'Mcp-Protocol-Version, Mcp-Session-Id');
@@ -132,19 +139,25 @@ export async function startOffice(options: OfficeOptions = {}) {
   const bindHost = options.host ?? '127.0.0.1';
   const loopback = bindHost === '::' || bindHost === '::1' ? '[::1]' : '127.0.0.1';
   const fixedOrigin = options.publicOrigin ? new URL(options.publicOrigin).origin : undefined;
+  const fallbackOrigin = options.fallbackOrigin ? new URL(options.fallbackOrigin) : undefined;
   const registry = new OfficeRegistry(now);
   const rooms = new Map<string, RoomEvents>();
   const standIns = new Map<string, { abort: AbortController; done: Promise<void>; expiresAt: number }>();
   const webhooks = new WebhookHub(options.allowLocalWebhooks ?? (!options.production && !fixedOrigin && isLoopback(bindHost)), {
     presence(slug, id, active) {
       const room = rooms.get(slug)?.room;
-      if (active) room?.addClerk(id);
+      if (active && room) {
+        room.reopen();
+        room.addClerk(id);
+      }
       else room?.removeClerk(id);
     },
-    delivery(slug, name, phase, eventId) {
-      rooms.get(slug)?.room.wire({
+    delivery(slug, name, phase, event) {
+      const room = rooms.get(slug)?.room;
+      if (phase === 'delivered' && event) room?.recordDelivery(name, 'pushed', 1);
+      room?.wire({
         direction: 'out', method: 'webhook', summary: `${name} · ${phase}`,
-        payload: { name, phase, ...(eventId ? { eventId } : {}) },
+        payload: { name, phase, ...event },
       });
     },
   });
@@ -191,8 +204,8 @@ export async function startOffice(options: OfficeOptions = {}) {
   };
   const handlers = new Map<string, ReturnType<typeof toNodeHandler>>();
   const getMcpHandler = (origin: string, scopedRoom?: string) => {
-    const scope = scopedRoom ?? '';
-    let handler = handlers.get(scope);
+    const key = `${origin}|${scopedRoom ?? ''}`;
+    let handler = handlers.get(key);
     if (!handler) {
       const mcp = createMcpHandler(() => createOfficeMcp({
         origin, scopedRoom, html,
@@ -212,8 +225,9 @@ export async function startOffice(options: OfficeOptions = {}) {
         async fetch(request, options) {
           const rpc = options?.parsedBody as Rpc | undefined;
           const discover = rpc?.method === 'server/discover';
+          const initialize = rpc?.method === 'initialize';
           const modernTool = rpc?.method === 'tools/call' && request.headers.get('Mcp-Protocol-Version') === PROTOCOL_VERSION;
-          if (!discover && !modernTool) return mcp.fetch(request, options);
+          if (!discover && !initialize && !modernTool) return mcp.fetch(request, options);
           if (discover && !request.headers.has('Mcp-Protocol-Version') && !rpc.params?._meta) {
             // Lightweight clients can bootstrap discovery before constructing their 2026 envelope.
             const headers = new Headers(request.headers);
@@ -235,8 +249,8 @@ export async function startOffice(options: OfficeOptions = {}) {
           };
           const headers = new Headers(response.headers);
           headers.delete('Content-Length');
-          if (discover && message.result?.capabilities) message.result.capabilities.events = {};
-          const name = rpc.params?.name;
+          if ((discover || initialize) && message.result?.capabilities) message.result.capabilities.events = {};
+          const name = rpc?.params?.name;
           if (modernTool && typeof name === 'string' && message.error?.code === -32602 && message.error.message === `Tool ${name} not found`) {
             return Response.json({
               jsonrpc: '2.0', id: message.id,
@@ -246,7 +260,7 @@ export async function startOffice(options: OfficeOptions = {}) {
           return Response.json(message, { status: response.status, headers });
         },
       });
-      handlers.set(scope, handler);
+      handlers.set(key, handler);
     }
     return handler;
   };
@@ -255,17 +269,28 @@ export async function startOffice(options: OfficeOptions = {}) {
     const address = http.address();
     if (!address || typeof address === 'string') throw new HttpError(503, 'The office is starting.');
     const local = new URL(`http://${loopback}:${address.port}`);
-    const origin = new URL(fixedOrigin ?? local.origin);
-    const url = new URL(req.url ?? '/', origin);
+    const forwardedProto = firstHeader(req.headers['x-forwarded-proto']);
+    const forwardedProtocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : undefined;
+    const protocol = forwardedProtocol ?? (fallbackOrigin?.protocol === 'https:' ? 'https' : 'http');
+    const host = originForHost('http', req.headers.host);
+    const forwarded = originForHost(protocol, firstHeader(req.headers['x-forwarded-host']));
+    const publicRequest = Boolean(fixedOrigin || fallbackOrigin || forwarded || forwardedProtocol || !isLoopback(bindHost));
+    const requestedOrigin = forwarded ?? (host && !isLoopback(host.hostname) ? originForHost(protocol, req.headers.host) : undefined)
+      ?? fallbackOrigin ?? originForHost(protocol, req.headers.host) ?? local;
+    const origin = fixedOrigin ?? (publicRequest ? requestedOrigin.origin : local.origin);
+    const url = new URL(req.url ?? '/', local);
     const scoped = url.pathname.match(/^\/r\/([^/]+)(?:\/(.*))?$/);
     const scopedRoom = scoped?.[1];
     const action = scoped?.[2];
-    if (scopedRoom && !roomSlug.safeParse(scopedRoom).success) throw new HttpError(400, 'Invalid room name.');
     const mcp = url.pathname === '/mcp' || Boolean(scopedRoom && action === 'mcp');
-    const api = scopedRoom && action && ['state', 'log', 'stand-in', 'bell', 'happening', 'reset', 'control'].includes(action);
-    if (mcp || api) {
-      cors(req, res, local, origin);
+    const api = scopedRoom && action && ['state', 'log', 'stand-in', 'bell', 'happening', 'trigger', 'reset', 'control'].includes(action);
+    if (mcp || scopedRoom || url.pathname.startsWith('/mcp/assets/')) {
+      cors(res);
       res.setHeader('Referrer-Policy', 'no-referrer');
+      if (!publicRequest && (!host || !isLoopback(host.hostname) || (host.port || '80') !== String(address.port))) {
+        throw new HttpError(403, 'Invalid Host header.');
+      }
+      if (scopedRoom && !roomSlug.safeParse(scopedRoom).success) throw new HttpError(400, 'Invalid room name.');
       if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
     }
 
@@ -282,27 +307,36 @@ export async function startOffice(options: OfficeOptions = {}) {
         }
       }
       const rpc = body as Rpc | undefined;
-      if (rpc?.method && eventMethods.has(rpc.method) && req.headers['mcp-protocol-version'] === PROTOCOL_VERSION) {
+      const version = firstHeader(req.headers['mcp-protocol-version']);
+      const envelopeVersion = (rpc?.params?._meta as Record<string, unknown> | undefined)?.[PROTOCOL_VERSION_META_KEY];
+      const modern = (version !== undefined && version >= PROTOCOL_VERSION)
+        || (typeof envelopeVersion === 'string' && envelopeVersion >= PROTOCOL_VERSION);
+      if (rpc?.method && (modern ? eventMethods : legacyEventMethods).has(rpc.method)) {
         const method = rpc.method;
+        const envelope = modern ? COMPLETE : {};
         let webhookRoom: Room | undefined;
         try {
           if (rpc.jsonrpc !== '2.0' || (typeof rpc.id !== 'string' && typeof rpc.id !== 'number')) {
             throw new EventError(-32600, 'An event request must have a JSON-RPC ID.', undefined, 400);
           }
-          validateEventEnvelope(req, rpc.params);
-          validateEventHeader(req, method);
+          if (modern) {
+            if (!version) throw new EventError(-32020, 'The MCP-Protocol-Version header is required.', undefined, 400);
+            if (version !== PROTOCOL_VERSION) throw new EventError(-32022, 'Unsupported protocol version.', undefined, 400);
+            validateEventEnvelope(req, rpc.params);
+            validateEventHeader(req, method);
+          }
           if (method === 'events/list') {
             parseEventInput(z.object({ cursor: z.string().nullish() }).optional(), rpc.params);
             rooms.get(scopedRoom ?? activeRoomSlug ?? '')?.room.wire({
               direction: 'in', method, summary: method, payload: {},
             });
-            json(res, { jsonrpc: '2.0', id: rpc.id, result: { ...COMPLETE, events: eventDefinitions(Boolean(scopedRoom)) } });
+            json(res, { jsonrpc: '2.0', id: rpc.id, result: { ...envelope, events: eventDefinitions(Boolean(scopedRoom), !modern) } });
             return;
           }
           const inputSchema = method === 'events/poll' ? pollInput : method === 'events/stream' ? streamInput
             : method === 'events/subscribe' ? subscribeInput : unsubscribeInput;
           const input = parseEventInput(inputSchema, rpc.params);
-          validateEventHeader(req, method, input.name);
+          if (modern) validateEventHeader(req, method, input.name);
           const slug = scopedRoom ?? input.arguments?.room;
           const events = slug && rooms.get(slug);
           if (!events) throw new EventError(-32024, 'Use the room event filter from open_post_office.');
@@ -312,7 +346,7 @@ export async function startOffice(options: OfficeOptions = {}) {
             events.stream(req, res, rpc.id, name, streamInput.parse(input));
             return;
           }
-          let result: object = COMPLETE;
+          let result: object = envelope;
           if (method === 'events/poll') {
             const poll = pollInput.parse(input);
             const page = events.poll(name, poll);
@@ -333,7 +367,7 @@ export async function startOffice(options: OfficeOptions = {}) {
           if (method === 'events/subscribe') {
             const subscription = subscribeInput.parse(input);
             result = {
-              ...COMPLETE,
+              ...envelope,
               ...await webhooks.subscribe(room.slug, name, subscription, () => {
                 const replay = events.replay(name, subscription.cursor, subscription.maxAgeMs);
                 return { ...replay, events: replay.events.map(event => events.occurrence(event)) };
@@ -354,7 +388,7 @@ export async function startOffice(options: OfficeOptions = {}) {
         }
         return;
       }
-      await getMcpHandler(origin.origin, scopedRoom)(req, res, body);
+      await getMcpHandler(origin, scopedRoom)(req, res, body);
       return;
     }
 
@@ -365,6 +399,7 @@ export async function startOffice(options: OfficeOptions = {}) {
 
     if (api) {
       const room = getRoom(scopedRoom);
+      webhooks.prune();
       const state = (view = room.snapshot()) => ({
         ...view,
         standInRemainingMs: Math.max(0, (standIns.get(room.slug)?.expiresAt ?? 0) - Date.now()),
@@ -379,7 +414,8 @@ export async function startOffice(options: OfficeOptions = {}) {
       if (req.method === 'GET' && action === 'log') {
         const cursor = Number(url.searchParams.get('cursor') ?? url.searchParams.get('after') ?? 0);
         if (!Number.isSafeInteger(cursor) || cursor < 0) throw new HttpError(400, 'Invalid log cursor.');
-        json(res, { boot: room.instance, ...room.wireSince(cursor) });
+        const boot = url.searchParams.get('boot');
+        json(res, { boot: room.instance, ...room.wireSince(boot && boot !== room.instance ? 0 : cursor) });
         return;
       }
       if (req.method !== 'POST' || action === 'state' || action === 'log') throw new HttpError(405, 'Method not allowed.');
@@ -428,6 +464,20 @@ export async function startOffice(options: OfficeOptions = {}) {
           const kind = happeningInput.safeParse(input.type ?? input.kind);
           if (!kind.success) throw new HttpError(400, 'Unknown street happening.');
           room.happening(kind.data);
+          break;
+        }
+        case 'trigger': {
+          const trigger = triggerInput.safeParse(raw);
+          if (!trigger.success) throw new HttpError(400, 'Unknown event or trigger kind.');
+          room.tick();
+          const cursor = room.cursor;
+          const error = room.trigger(trigger.data);
+          if (error) throw new HttpError(409, error);
+          const events = attach(room);
+          for (const event of room.eventsSince(cursor).events) {
+            if (event.deliveryCursor === undefined) continue;
+            room.wire({ direction: 'in', method: 'trigger', summary: `${event.name} · ${event.data.kind}`, payload: events.occurrence(event) });
+          }
           break;
         }
         case 'reset':
@@ -482,7 +532,7 @@ export async function startOffice(options: OfficeOptions = {}) {
   }
   const address = http.address();
   if (!address || typeof address === 'string') throw new Error('The office did not bind to a TCP port.');
-  const origin = fixedOrigin ?? `http://${loopback}:${address.port}`;
+  const origin = fixedOrigin ?? fallbackOrigin?.origin ?? `http://${loopback}:${address.port}`;
   const ticks = setInterval(() => {
     const time = now();
     for (const events of rooms.values()) {
@@ -515,7 +565,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const office = await startOffice({
     port: Number(process.env.PORT ?? 5277),
     host: process.env.HOST ?? '127.0.0.1',
-    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN || (vercelHost ? `https://${vercelHost}` : undefined),
+    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN,
+    fallbackOrigin: vercelHost ? `https://${vercelHost}` : undefined,
     production: process.argv.includes('--production'),
     allowLocalWebhooks: process.env.POST_OFFICE_LOCAL_WEBHOOKS === '1' ? true : undefined,
   });

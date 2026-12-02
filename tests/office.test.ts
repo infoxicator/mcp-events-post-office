@@ -291,6 +291,56 @@ describe('counter conversation and street happenings', () => {
   });
 });
 
+describe('on-demand event triggers', () => {
+  it('uses the normal customer transitions and updates patience and the score', () => {
+    const { room } = shift();
+    const event = 'postoffice.customer';
+    expect(room.trigger({ event, kind: 'left' })).toBe('Seat a customer first.');
+    room.trigger({ event, kind: 'arrived' });
+    const [customer] = room.snapshot().customers;
+    room.trigger({ event, kind: 'grumbling' });
+    expect(room.snapshot().customers[0]).toMatchObject({ id: customer.id, mood: 'grumbling', patienceSeconds: 40 });
+    expect(room.trigger({ event, kind: 'grumbling' })).toBe('All waiting customers are already grumbling.');
+    room.trigger({ event, kind: 'left' });
+    expect(room.snapshot()).toMatchObject({ customers: [], score: { leftWaiting: 1 } });
+    expect(room.deliveryHistory(event).map(({ data }) => [data.kind, data.customer_id]))
+      .toEqual(['arrived', 'grumbling', 'left'].map(kind => [kind, customer.id]));
+  });
+
+  it('finishes and jams the selected station and starts demo work on an idle counter', () => {
+    const { room, station, advance } = shift();
+    const event = 'sorting.timer';
+    expect(room.trigger({ event, kind: 'ready', station: 'scale' })).toBe('The station timer has already moved on.');
+    room.process('express_tube');
+    room.trigger({ event, kind: 'ready', station: 'chute' });
+    expect(station('chute')).toMatchObject({ status: 'ready', jamRemainingSeconds: 30 });
+    room.trigger({ event, kind: 'jammed', station: 'chute' });
+    expect(station('chute')).toMatchObject({ status: 'jammed', remainingSeconds: 0 });
+    room.trigger({ event, kind: 'jammed' });
+    expect(station('press-1').status).toBe('jammed');
+    room.trigger({ event, kind: 'ready' });
+    expect(station('press-2').status).toBe('ready');
+    expect(room.deliveryHistory(event).map(({ data }) => [data.station, data.kind])).toEqual([
+      ['chute', 'ready'], ['chute', 'jammed'], ['press-1', 'jammed'], ['press-2', 'ready'],
+    ]);
+    advance(29_999);
+    expect(station('press-2').status).toBe('ready');
+    advance(1);
+    expect(station('press-2').status).toBe('jammed');
+  });
+
+  it('makes demo rain and moths visible and resets them with the shift', () => {
+    const { room } = shift();
+    const event = 'street.happening';
+    room.trigger({ event, kind: 'rain' });
+    room.trigger({ event, kind: 'rain' });
+    room.trigger({ event, kind: 'moths' });
+    expect(room.snapshot()).toMatchObject({ rain: true, moths: true, pile: 0, score: { deadLettered: 0 } });
+    expect(room.deliveryHistory(event).map(({ data }) => data.kind)).toEqual(['rain', 'rain', 'moths']);
+    expect(room.reset()).toMatchObject({ rain: false, moths: false });
+  });
+});
+
 describe('room history', () => {
   it('replays events in deadline order and provides an isolated subscription payload', () => {
     const { room, advance } = shift();
