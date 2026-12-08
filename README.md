@@ -21,6 +21,92 @@ Inspired by the [MCP Events Test Kitchen](https://huggingface.co/spaces/olaservo
 
 ---
 
+## Play the Postman Workbench Quest
+
+Use one **MCP Request** tab for the counter app, scripts, and all three event delivery modes.
+
+1. Save the request in a **Collection**. Select **HTTP** and enter the root endpoint `https://mcp-events-post-office.vercel.app/mcp`, or `http://127.0.0.1:5277/mcp` when running the server locally. In **Settings → MCP protocol version**, select `Auto` or `2026-07-28`.
+2. Paste the starter script below into **Scripts → After response**. It uses `pm.collectionVariables.set(...)` because the Events form validates **Arguments** using Collection or active Environment variables. Run-local `pm.variables.set(...)` values are unavailable to that form. To use an active Environment, change `const scope = pm.collectionVariables` to `const scope = pm.environment`.
+3. Click **Connect**. In **Message → Capabilities → Tools**, select `open_post_office` and click **Run**. In **Response → Preview**, click **Pin app so new events don't replace it**. Keep the root endpoint connected during the quest so the Preview stays pinned.
+4. Select **Quest** and follow the missions in the pinned app. If you started in a standalone room, pass its copied `{"room":"<slug>"}` arguments to `open_post_office` to attach to the same room. If you use the room-scoped `/r/<room>/mcp` endpoint, open **Message → Capabilities → Events** to list events and run `look` with `{}` to capture the same variables.
+
+<details>
+<summary>Starter script for Scripts → After response</summary>
+
+```js
+// Save the MCP Request in a Collection before running this script.
+const scope = pm.collectionVariables;
+const result = pm.response.result;
+const params = pm.request.params;
+const name = params && params.name;
+
+function save(key, value) {
+    if (typeof value === "string" && value) scope.set(key, value);
+    else scope.unset(key);
+}
+
+if (pm.request.method === "tools/call" &&
+    (name === "open_post_office" || name === "look")) {
+    let data = result && result.structuredContent;
+    if (!data && name === "look") {
+        const part = result && result.content &&
+            result.content.find(entry => entry.type === "text");
+        try { data = part && JSON.parse(part.text); }
+        catch { data = undefined; }
+    }
+
+    pm.test(name + " returned the room data", () => {
+        pm.expect(Boolean(result && !result.isError && data && data.room)).to.equal(true);
+        if (name === "open_post_office") {
+            pm.expect(data.event_filter).to.have.property("subscription_key");
+        } else {
+            pm.expect(data.customers).to.be.an("array");
+            pm.expect(data.stations).to.be.an("array");
+        }
+    });
+
+    if (result && !result.isError && data) {
+        const previousRoom = scope.get("office_room");
+        save("office_room", data.room);
+        if (data.endpoint || data.room !== previousRoom) {
+            save("office_endpoint", data.endpoint);
+        }
+        if (data.event_filter || data.room !== previousRoom) {
+            save("office_filter_room", data.event_filter && data.event_filter.room);
+            save("office_subscription_key", data.event_filter && data.event_filter.subscription_key);
+        }
+
+        if (name === "look") {
+            const customers = Array.isArray(data.customers) ? data.customers : [];
+            const customer = customers.find(entry => entry.mood === "grumbling") ||
+                customers.find(entry => entry.mood === "waiting") || customers[0];
+            const stations = Array.isArray(data.stations) ? data.stations : [];
+            const jammed = stations.find(station => station.status === "jammed");
+            save("office_customer_id", customer && customer.id);
+            save("office_item", customer && customer.item);
+            save("office_jammed_station", jammed && jammed.id);
+        }
+    }
+}
+```
+
+</details>
+
+| Mission | What to do |
+| --- | --- |
+| 1. Launch & Pin the App | Run `open_post_office`, pin the app, and run `look` with `{"room":"{{office_room}}"}` to clock in. |
+| 2. Wire Variables to Push | In **Message → Capabilities → Events**, choose `postoffice.customer` and set `delivery` to `push`. In **Arguments**, enter `{{office_filter_room}}` for `room` and `{{office_subscription_key}}` for `subscription_key`. Click **Subscribe**, then **Summon Cooper** in the app. |
+| 3. Scripted Tool Loop | Subscribe to `sorting.timer` with `delivery` set to `push` and the same **Arguments**. Run `look`, then `process` with `{{office_item}}`. Wait for `state: "ready"`, then run `dispatch` with `{{office_customer_id}}`. |
+| 4. Cursor Time Travel | Keep `street.happening` unsubscribed. Click **Trigger Space Goose**, then **Copy Cursor**. Set `delivery` to `poll`, fill in **Arguments**, paste the literal cursor into **Subscription options → cursor**, and click **Subscribe** to replay the event. |
+| 5. Station Jam Drill | Click **Start Jam Drill**, then run `look` again. Run `say` with `{{office_customer_id}}` and `clear` with `{{office_jammed_station}}`. |
+| 6. Signed Webhooks Boss | Set `delivery` to `webhook` on `street.happening` and enter the same **Arguments**. Leave `url` blank in Postman Desktop to use the managed callback (**Setting up a Postman callback URL…**), or use `{{office_callback_url}}` with your own HTTPS forwarder and signing secret. Click **Fire Test Event** after **Subscribed**. Choose **Skip Bonus (Graduate)** if the callback is unavailable. |
+
+In **Response → Timeline**, select an `events / <event name>` row and open **JSON** to inspect the occurrence. Hover **Subscribed** to reveal **Unsubscribe**. Postman resolves variables in tool and event arguments, event names, and `webhook.url`. Use literal values for `cursor`, `heartbeatMs`, `maxAgeMs`, `maxEvents`, `ttlMs`, and `receiverPort`.
+
+The checklist advances from real tool and event traffic. Use **Inspect in Wire log** to open the frame behind a hint. **Sandbox** hides the campaign and pauses quest tracking. **Replay Quest** resets the campaign in the current room, including its quest totals, while existing connections stay open.
+
+---
+
 ## How it works
 
 Traditional MCP servers wait for a model to ask. **MCP Events** flips that around: the server pushes asynchronous events whenever the world changes, waking the agent only when there is work to do.

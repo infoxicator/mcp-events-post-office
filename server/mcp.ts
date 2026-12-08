@@ -16,6 +16,7 @@ export interface OfficeGateway {
   openRoom: (slug?: string) => Room;
   subscriptionKey: (slug: string) => string;
   html?: () => Promise<string>;
+  isStandIn?: boolean;
 }
 
 const roomSchema = roomSlug.optional();
@@ -37,24 +38,28 @@ export function createOfficeMcp(gateway: OfficeGateway) {
     isError: true,
     content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }],
   });
-  const tool = (name: string, slug: string | undefined, args: object, run: (room: Room) => unknown, message?: string) => {
+  const tool = (name: string, slug: string | undefined, args: Record<string, unknown>, run: (room: Room) => unknown, message?: string) => {
     try {
       const room = roomFor(slug);
       room.wire({ direction: 'in', method: 'tools/call', summary: name, payload: { name, arguments: args } });
+      const quest = gateway.isStandIn ? undefined : room.quest;
+      const before = quest && name === 'clear' ? room.stationStatus(args.station) : undefined;
       try {
         const value = run(room);
         const result = success(value, message);
-        room.wire({
+        const wire = room.wire({
           direction: 'out', method: 'tools/call result', summary: name,
           payload: { name, text: name === 'look' ? '(the state of the post office)' : result.content[0].text },
         });
+        quest?.onToolResult(name, args, { value, before, timerPosition: room.deliveryCursor('sorting.timer') }, wire);
         return result;
       } catch (error) {
         const result = failure(error);
-        room.wire({
+        const wire = room.wire({
           direction: 'out', method: 'tools/call result', summary: `${name} · error`,
           payload: { name, text: result.content[0].text, isError: true },
         });
+        quest?.onToolResult(name, args, { error: result.content[0].text }, wire);
         return result;
       }
     } catch (error) {
@@ -76,8 +81,12 @@ export function createOfficeMcp(gateway: OfficeGateway) {
       const endpoint = `${origin}/r/${room.slug}/mcp`;
       const url = `${origin}/r/${room.slug}`;
       const event_filter = { room: room.slug, subscription_key: gateway.subscriptionKey(room.slug) };
-      const text = `Post office ${room.slug} is ready. Connect to ${endpoint}, subscribe to postoffice.customer, sorting.timer, and street.happening using event_filter, then call look to begin the shift. ${url}`;
-      room.wire({ direction: 'out', method: 'tools/call result', summary: name, payload: { name, text } });
+      const connection = scopedRoom
+        ? `This request is scoped to ${endpoint}.`
+        : `For the Quest, keep the root /mcp request open and select "Pin app so new events don't replace it" in Response → Preview. Room-scoped endpoint is ${endpoint}.`;
+      const text = `Post office ${room.slug} is ready. ${connection} Call look to begin the shift and use event_filter to subscribe to postoffice.customer, sorting.timer, and street.happening. ${url}`;
+      const wire = room.wire({ direction: 'out', method: 'tools/call result', summary: name, payload: { name, text } });
+      if (!gateway.isStandIn) room.quest?.onOpenPostOffice(wire);
       return {
         isError: false,
         content: [{ type: 'text', text }],
@@ -92,7 +101,11 @@ export function createOfficeMcp(gateway: OfficeGateway) {
     description: 'Read customers, station timers, score, dead-letter pile, menu, and recently spoken lines. Also starts your clerk shift.',
     inputSchema: z.object({ room: roomSchema }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  }, async ({ room }) => tool('look', room, {}, state => state.look()));
+  }, async ({ room }) => tool('look', room, {}, state => ({
+    ...state.look(),
+    endpoint: `${origin}/r/${state.slug}/mcp`,
+    event_filter: { room: state.slug, subscription_key: gateway.subscriptionKey(state.slug) },
+  })));
 
   server.registerTool('process', {
     title: 'Process a mail item',

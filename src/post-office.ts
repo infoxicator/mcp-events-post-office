@@ -1,6 +1,7 @@
 import type { EventTrigger, Happening, OfficeSnapshot, WireEntry } from '../server/office';
 import { icon, postmanMark, type Icon } from './art';
 import { paintScene, sceneMarkup, sceneEffects } from './scene';
+import { mountQuest, questModeMarkup, questPanelMarkup } from './quest';
 import './style.css';
 import './counter-details.css';
 
@@ -34,6 +35,7 @@ const weather: { type: Happening; label: string; icon: Icon }[] = [
   { type: 'flicker', label: 'Power Flicker', icon: 'flicker' },
 ];
 const tabs = [
+  { id: 'postman', label: 'Postman' },
   { id: 'agent', label: 'MCP App' },
   { id: 'fast-agent', label: 'fast-agent' },
   { id: 'opencode', label: 'opencode' },
@@ -81,7 +83,7 @@ const activityLabels: Record<string, string> = {
   'process()': 'Sorting started', 'dispatch()': 'Dispatched', 'clear()': 'Sent to airlock',
   'say()': 'Clerk spoke', 'events/stream': 'Stream changed', 'look()': 'Clerk on duty',
 };
-type Action = 'stand-in' | 'bell' | 'happening' | 'reset' | 'trigger';
+type Action = 'stand-in' | 'bell' | 'happening' | 'reset' | 'trigger' | 'quest';
 
 function markup(options: PostOfficeOptions, roomUrl: string, connections: Record<typeof tabs[number]['id'], string>) {
   const home = escapeHtml(new URL('/', options.origin).href);
@@ -92,6 +94,7 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
       <span class="brand-divider" aria-hidden="true"></span><h1>Space Post Office</h1>
     </div>
     <div class="masthead-actions">
+      ${questModeMarkup}
       <div class="room-pill">
         <span class="room-label">Room code:</span>
         <code>${escapeHtml(options.room)}</code>
@@ -105,6 +108,7 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
   </header>
 
   <main class="dashboard">
+    ${questPanelMarkup}
     <section class="counter-panel" aria-label="Live service counter">${sceneMarkup()}</section>
 
     <aside class="ledger" aria-label="Office controls and activity">
@@ -141,11 +145,19 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
           ${tabs.map((tab, index) => `<button type="button" id="connect-tab-${tab.id}" role="tab" data-tab="${tab.id}" aria-controls="connect-${tab.id}" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}">${tab.label}</button>`).join('')}
         </div>
         ${tabs.map((tab, index) => `<div id="connect-${tab.id}" role="tabpanel" aria-labelledby="connect-tab-${tab.id}"${index === 0 ? '' : ' hidden'}>
+          ${tab.id === 'postman' ? '<p class="connect-caption">One-tab MCP App + Scripts + Events</p>' : ''}
           <div class="connection-box">
             <code tabindex="0" title="${escapeHtml(connections[tab.id])}">${escapeHtml(connections[tab.id])}</code>
             <button class="icon-button" type="button" data-copy="${tab.id}" aria-label="Copy ${tab.label} connection" title="Copy ${tab.label} connection">${icon('copy', 15)}</button>
             ${tab.id === 'python' ? `<a class="icon-button" data-open-link href="${clerk}" download="clerk.py" aria-label="Download clerk.py" title="Download clerk.py">${icon('download', 16)}</a>` : ''}
           </div>
+          ${tab.id === 'postman' ? `<details class="connect-fallback">
+            <summary>Room-scoped fallback</summary>
+            <div class="connection-box">
+              <code tabindex="0" title="${escapeHtml(roomUrl + '/mcp')}">${escapeHtml(roomUrl + '/mcp')}</code>
+              <button class="icon-button" type="button" data-copy="endpoint" aria-label="Copy room-scoped MCP URL" title="Copy room-scoped MCP URL">${icon('copy', 15)}</button>
+            </div>
+          </details>` : ''}
         </div>`).join('')}
       </section>
     </aside>
@@ -213,11 +225,13 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   const roomUrl = new URL(roomPath, options.origin).href;
   const endpoint = `${roomUrl}/mcp`;
   const connections = {
+    postman: new URL('/mcp', options.origin).href,
     agent: new URL('/mcp', options.origin).href,
     'fast-agent': endpoint,
     opencode: `opencode mcp add postoffice --url ${endpoint}`,
     python: `uv run clerk.py ${endpoint}`,
   };
+  root.classList.toggle('embedded', Boolean(options.embedded));
   root.innerHTML = markup(options, roomUrl, connections);
 
   const get = <T extends HTMLElement = HTMLElement>(query: string) => root.querySelector<T>(query)!;
@@ -272,6 +286,15 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
     toastTimer = window.setTimeout(() => { toast.hidden = true; }, 3300);
   };
 
+  function copy(value: string) {
+    void copyText(value).then(() => notify('Copied.'), error => notify(error.message, true));
+  }
+
+  const quest = mountQuest(root, {
+    room: options.room, endpoint: connections.postman, signal: lifetime.signal,
+    action: body => act('quest', body), copy, inspect: cursor => { void inspectWire(cursor); },
+  });
+
   function paintFeed(state: OfficeSnapshot) {
     const activity = [...state.activity].sort((a, b) => b.id - a.id).slice(0, 20);
     const activeIds = new Set(activity.map(item => item.id));
@@ -313,6 +336,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
         node = document.createElement('details');
         node.className = 'wire-row';
         node.dataset.wireId = rowId;
+        node.dataset.wireCursor = String(row.cursor);
         if ((row.payload as { isError?: boolean } | undefined)?.isError === true) node.dataset.error = 'true';
         node.innerHTML = `<summary><span class="wire-direction">${escapeHtml(row.direction)}</span><code>${escapeHtml(row.method)}</code><span class="wire-summary">${escapeHtml(row.summary)}</span><time>${timeLabel(row.time)}</time></summary>
           <pre>${escapeHtml(JSON.stringify(row.payload ?? row, null, 2))}</pre>`;
@@ -326,6 +350,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   function syncControls() {
     const expired = Boolean(snapshot && snapshot.remainingMs <= 0);
     const available = Boolean(snapshot) && !expired && !busy;
+    quest.paint(snapshot?.quest, !available);
     actionButtons.forEach(button => { button.disabled = !available; });
     triggerButtons.forEach(button => { button.disabled = !available; });
     stations.forEach(station => {
@@ -463,6 +488,34 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
     paintWire([]);
   }
 
+  async function inspectWire(cursor: number) {
+    if (drawer.hidden) wireToggle.click();
+    try {
+      const selector = `[data-wire-cursor="${cursor}"]`;
+      if (wireEntries.some(row => row.cursor === cursor && row.quiet)) {
+        heartbeat.checked = true;
+        paintWire(wireEntries);
+      }
+      if (!drawer.querySelector(selector)) await refreshWire();
+      if (wireEntries.some(row => row.cursor === cursor && row.quiet) && !heartbeat.checked) {
+        heartbeat.checked = true;
+        paintWire(wireEntries);
+      }
+      const row = drawer.querySelector<HTMLDetailsElement>(selector);
+      if (!row) {
+        notify('That frame has aged out of the Wire log.', true);
+        return;
+      }
+      drawer.querySelector('.wire-highlight')?.classList.remove('wire-highlight');
+      row.classList.add('wire-highlight');
+      row.open = true;
+      row.querySelector('summary')?.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'nearest' });
+    } catch (error) {
+      if (!lifetime.signal.aborted) notify(error instanceof Error ? error.message : 'Could not open the Wire log.', true);
+    }
+  }
+
   async function refreshWire(signal?: AbortSignal) {
     if (drawer.hidden) return;
     const query = new URLSearchParams({ cursor: String(wireLogCursor), boot: wireBoot ?? '' });
@@ -572,10 +625,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
     else if (target.dataset.tab) selectTab(target.dataset.tab);
     else if (target.dataset.copy) {
       const kind = target.dataset.copy as keyof typeof clientCopies;
-      void copyText(clientCopies[kind]).then(
-        () => notify('Copied.'),
-        error => notify(error.message, true),
-      );
+      copy(clientCopies[kind]);
     } else if (target.hasAttribute('data-open-link') && options.openLink) {
       event.preventDefault();
       void options.openLink((target as HTMLAnchorElement).href).catch(error => notify(error.message, true));

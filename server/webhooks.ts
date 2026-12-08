@@ -11,7 +11,7 @@ type CallbackFailure = 'connection_refused' | 'timeout' | 'tls_error' | 'http_4x
 type Delivery = { cursor: string; event?: Occurrence; control?: object };
 interface WebhookObserver {
   presence(room: string, id: string, active: boolean): void;
-  delivery(room: string, name: OfficeEventName, phase: 'verification' | 'delivered' | 'declined' | 'failed', event?: Occurrence): void;
+  delivery(room: string, name: OfficeEventName, phase: 'verification' | 'delivered' | 'declined' | 'failed', event?: Occurrence, subscriptionId?: string): void;
 }
 interface Subscription {
   id: string;
@@ -263,7 +263,7 @@ export class WebhookHub {
           }
         }
         if (subscription.abort.signal.aborted) return;
-        this.observer?.delivery(subscription.room, subscription.name, phase, event);
+        this.observer?.delivery(subscription.room, subscription.name, phase, event, subscription.id);
         subscription.cursor = cursor;
         subscription.queue.shift();
       }

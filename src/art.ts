@@ -14,6 +14,9 @@ const paths = {
   flicker: '<path d="m13 2-8 12h6l-1 8 9-12h-6l1-8Z"/>',
   reset: '<path d="M4 10a8 8 0 0 1 14-4l2 3m0-5v5h-5m5 5a8 8 0 0 1-14 4l-2-3m0 5v-5h5"/>',
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/>',
+  rank: '<circle cx="12" cy="9" r="6"/><path d="m8 14-1 7 5-3 5 3-1-7"/>',
   chevron: '<path d="m7 10 5 5 5-5"/>',
 } as const;
 

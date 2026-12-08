@@ -1,5 +1,6 @@
 /** In-memory simulation of a tiny MCP Events post office. */
 import { randomBytes, randomUUID } from 'node:crypto';
+import type { QuestSnapshot, QuestTracker } from './quest';
 
 export const EVENT_NAMES = ['postoffice.customer', 'sorting.timer', 'street.happening'] as const;
 export type OfficeEventName = (typeof EVENT_NAMES)[number];
@@ -111,6 +112,7 @@ export interface OfficeSnapshot {
   flicker: boolean;
   subscriptions?: {name: OfficeEventName; streams: number; webhooks: number; pushed: number; polled: number; cursor: string | null}[];
   cursor: number;
+  quest?: QuestSnapshot;
 }
 
 interface WaitingCustomer extends Customer {
@@ -204,6 +206,7 @@ export class Room {
   #moths = false;
   flickerUntil = -Infinity;
   standIn = false;
+  quest?: QuestTracker;
 
   constructor(slug: string, now: () => number = Date.now, lifetimeMs = 4 * 60 * 60_000) {
     this.slug = slug;
@@ -376,13 +379,13 @@ export class Room {
     this.tick();
     return this.#addCustomer(itemId);
   }
-  #addCustomer(itemId?: string): Customer {
+  #addCustomer(itemId?: string, preferredProfile?: (typeof CUSTOMER_PROFILES)[number]): Customer {
     const item = itemById(itemId ?? ITEMS[this.#customerCounter % ITEMS.length].id);
     if (!item) throw new Error(`Unknown mail item: ${itemId}`);
     if (this.#customers.length >= customerSpots) throw new Error('All four counter spots are occupied.');
     const index = this.#customerCounter++;
     const time = this.#lastTick;
-    const profile = CUSTOMER_PROFILES
+    const profile = preferredProfile ?? CUSTOMER_PROFILES
       .map((_, offset) => CUSTOMER_PROFILES[(index + offset) % CUSTOMER_PROFILES.length])
       .find(candidate => !this.#customers.some(customer => customer.name === candidate.name))!;
     const customer: WaitingCustomer = {
@@ -400,6 +403,35 @@ export class Room {
     }, time);
     return publicCustomer(customer);
   }
+  summonCooper(): Customer {
+    this.reopen();
+    this.markClerk();
+    const profile = CUSTOMER_PROFILES.find(entry => entry.name === 'Cooper')!;
+    const cooper = this.#customers.find(customer => customer.name === profile.name);
+    if (cooper) this.#removeCustomer(cooper);
+    return this.#addCustomer('postcard', profile);
+  }
+
+  startJamDrill(): void {
+    this.reopen();
+    this.markClerk();
+    if (!this.#customers.length) this.summonCooper();
+    const customer = this.#customers[0];
+    this.#reassured.delete(customer.id);
+    this.#grumble(customer);
+    this.#adjustPatience(customer, 80_000);
+    const presses = this.#stations.filter(entry => entry.kind === 'press');
+    const station = presses.find(entry => entry.status === 'jammed') ?? presses[0];
+    this.#triggerTimer(station, 'jammed');
+  }
+
+  #grumble(customer: WaitingCustomer) {
+    customer.grumbled = false;
+    customer.cheeredUntil = -Infinity;
+    customer.patienceUntil = this.#lastTick + grumblePatience * 1000;
+    this.#advanceCustomers();
+  }
+
   arrive(itemId?: string): Customer { return this.addCustomer(itemId); }
   tick(now = this.#now()): void {
     if (this.#advancing || now <= this.#lastTick) return;
@@ -516,6 +548,7 @@ export class Room {
       moths: this.#moths, menu: ITEMS, heard: this.#heard,
       events: this.#events.slice(-30).reverse(), wireLog: this.#wireLog.slice(0, 60), activity: this.#activity.slice(0, 60),
       rain: this.rain, flicker: this.#lastTick < this.flickerUntil, cursor: this.#eventCursor,
+      ...(this.quest && { quest: this.quest.snapshot() }),
     });
   }
   state(): OfficeSnapshot { return this.snapshot(); }
@@ -525,6 +558,10 @@ export class Room {
     const heard = state.heard.filter(line => this.#lastTick - line.time < 90_000).slice(0, 6)
       .map(line => ({ ...line, seconds_ago: Math.round((this.#lastTick - line.time) / 1000) }));
     return { ...state, heard, raining: state.rain, stats: state.score };
+  }
+  stationStatus(id: unknown): StationStatus | undefined {
+    this.tick();
+    return this.#stations.find(station => station.id === id)?.status;
   }
   process(itemId: string): Station {
     this.markClerk();
@@ -628,9 +665,12 @@ export class Room {
         : this.#customers[0];
       if (!customer) return input.kind === 'grumbling' && this.#customers.length
         ? 'All waiting customers are already grumbling.' : 'Seat a customer first.';
-      customer.cheeredUntil = -Infinity;
-      customer.patienceUntil = this.#lastTick + (input.kind === 'grumbling' ? grumblePatience * 1000 : 0);
-      this.#advanceCustomers();
+      if (input.kind === 'grumbling') this.#grumble(customer);
+      else {
+        customer.cheeredUntil = -Infinity;
+        customer.patienceUntil = this.#lastTick;
+        this.#advanceCustomers();
+      }
       return;
     }
     if (input.event === 'street.happening') {
@@ -648,8 +688,11 @@ export class Room {
     if (input.station && (input.kind === 'ready' ? station.status !== 'processing' : station.status !== 'ready')) {
       return 'The station timer has already moved on.';
     }
+    this.#triggerTimer(station, input.kind);
+  }
+  #triggerTimer(station: Station, kind: 'ready' | 'jammed') {
     if (station.status === 'idle') this.#startStation(station, ITEMS.find(item => item.station === station.kind)!);
-    this.#finishStation(station, itemById(station.item!)!, input.kind, this.#lastTick);
+    this.#finishStation(station, itemById(station.item!)!, kind, this.#lastTick);
   }
   happening(kind: Happening | string, startRain = false): {kind: string; detail: string; state: OfficeSnapshot} {
     this.tick();
@@ -709,6 +752,7 @@ export class Room {
     return { kind, detail, state: this.snapshot() };
   }
   reset(): OfficeSnapshot {
+    this.quest?.reset();
     this.#lastTick = this.#time();
     this.#customers = []; this.#score = { dispatched: 0, coins: 0, leftWaiting: 0, deadLettered: 0 };
     this.#heard = []; this.#reassured.clear(); this.#activity = [];

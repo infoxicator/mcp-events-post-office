@@ -14,6 +14,7 @@ const filter = z.strictObject({
   subscription_key: z.string().regex(/^[a-f0-9]{64}$/),
 });
 const optionalFilter = filter.partial();
+export const invalidFilterArguments = (args: unknown) => args !== undefined && !optionalFilter.safeParse(args).success;
 const base = z.object({ name: z.string().min(1), arguments: optionalFilter.optional() });
 const replayInput = base.extend({ cursor: z.string().max(512).nullish(), maxAgeMs: z.number().int().nonnegative().nullish() });
 export const pollInput = replayInput.extend({ maxEvents: z.number().int().positive().nullish() });
@@ -208,6 +209,7 @@ export class RoomEvents {
     const heartbeatMs = Math.max(1_000, Math.min(30_000, input.heartbeatMs || 15_000));
     const _meta = { [SUBSCRIPTION_ID_META_KEY]: id };
     const clerk = req.headers['x-post-office-clerk'];
+    const quest = clerk === 'stand-in' ? undefined : this.room.quest;
     const streamId = this.room.streamOpened(name, typeof clerk === 'string' ? clerk.slice(0, 100) : undefined);
     const stream = ++this.nextStream;
     const cursor = input.cursor ?? (typeof lastId === 'string' ? lastId : null);
@@ -234,11 +236,17 @@ export class RoomEvents {
       clearTimeout(timer);
       timer = setTimeout(() => notify('heartbeat', { cursor: this.cursor(this.room.deliveryCursor(name)) }, true), heartbeatMs);
       timer.unref();
-      this.room.wire({ direction: 'out', method: `notifications/events/${kind}`, summary: `${name} · ${kind}`, quiet, payload: { ...params, stream } });
-      if (kind === 'event') this.room.recordDelivery(name, 'pushed', 1);
+      const wire = this.room.wire({ direction: 'out', method: `notifications/events/${kind}`, summary: `${name} · ${kind}`, quiet, payload: { ...params, stream } });
+      if (kind === 'active') quest?.onStreamOpened(name, wire);
+      return wire;
     };
     const eventFrame = (event: OfficeEvent) => {
-      if (event.name === name && event.deliveryCursor !== undefined) notify('event', { ...this.occurrence(event) });
+      if (event.name !== name || event.deliveryCursor === undefined) return;
+      const occurrence = this.occurrence(event);
+      const wire = notify('event', { ...occurrence });
+      if (!wire) return;
+      this.room.recordDelivery(name, 'pushed', 1);
+      quest?.onEventPushed(occurrence, event.deliveryCursor, wire);
     };
     const unsub = this.room.subscribe(eventFrame);
     const disconnect = () => {
