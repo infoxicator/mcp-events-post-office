@@ -9,9 +9,22 @@ import type { OfficeEventName } from './office';
 
 type CallbackFailure = 'connection_refused' | 'timeout' | 'tls_error' | 'http_4xx' | 'http_5xx' | 'challenge_failed';
 type Delivery = { cursor: string; event?: Occurrence; control?: object };
+/** One HTTP request the server sent to a callback, as the quest's Webhook log shows it. The secret is never included. */
+export interface WebhookExchange {
+  kind: 'verification' | 'event';
+  name: OfficeEventName;
+  subscriptionId: string;
+  host: string;
+  headers: { 'webhook-id': string; 'webhook-timestamp': string; 'webhook-signature': string };
+  body: string;
+  attempt: number;
+  status?: number;
+  outcome: 'echoed' | 'delivered' | 'declined' | 'retrying' | 'failed' | CallbackFailure;
+}
 interface WebhookObserver {
   presence(room: string, id: string, active: boolean): void;
-  delivery(room: string, name: OfficeEventName, phase: 'verification' | 'delivered' | 'declined' | 'failed', event?: Occurrence): void;
+  exchange?(room: string, exchange: WebhookExchange): void;
+  delivery(room: string, name: OfficeEventName, phase: 'verification' | 'delivered' | 'declined' | 'failed', event?: Occurrence, subscriptionId?: string): void;
 }
 interface Subscription {
   id: string;
@@ -140,6 +153,10 @@ function callbackFailure(error: unknown): CallbackFailure {
   return 'connection_refused';
 }
 
+const shown = (headers: Record<string, string>) => ({
+  'webhook-id': headers['webhook-id'], 'webhook-timestamp': headers['webhook-timestamp'], 'webhook-signature': headers['webhook-signature'],
+});
+
 function identity(room: string, name: string, url: URL) {
   return 'sub_' + createHash('sha256').update(JSON.stringify([room, name, url.href])).digest('hex');
 }
@@ -180,11 +197,14 @@ export class WebhookHub {
     }
     const abort = new AbortController();
     this.verifications.set(id, abort);
+    const challenge = randomUUID();
+    const body = JSON.stringify({ type: 'verification', challenge });
+    const headers = signedHeaders(delivery.secret, `msg_verification_${randomUUID()}`, body, id);
+    const record: WebhookExchange = { kind: 'verification', name, subscriptionId: id, host: url.host, headers: shown(headers), body, attempt: 1, outcome: 'challenge_failed' };
     try {
-      const challenge = randomUUID();
-      const body = JSON.stringify({ type: 'verification', challenge });
       this.observer?.delivery(room, name, 'verification');
-      const response = await post(url, body, signedHeaders(delivery.secret, `msg_verification_${randomUUID()}`, body, id), abort.signal, true);
+      const response = await post(url, body, headers, abort.signal, true);
+      record.status = response.status;
       if (response.status < 200 || response.status >= 300) {
         throw new CallbackError(response.status >= 500 ? 'http_5xx' : response.status >= 400 ? 'http_4xx' : 'challenge_failed');
       }
@@ -192,10 +212,14 @@ export class WebhookHub {
       const expected = Buffer.from(challenge);
       const actual = typeof echo === 'string' ? Buffer.from(echo) : Buffer.alloc(0);
       if (actual.length !== expected.length || !timingSafeEqual(expected, actual)) throw new CallbackError('challenge_failed');
+      record.outcome = 'echoed';
     } catch (error) {
-      throw new EventError(-32027, 'The callback did not verify.', { reason: error instanceof SyntaxError ? 'challenge_failed' : callbackFailure(error) });
+      const reason = error instanceof SyntaxError ? 'challenge_failed' : callbackFailure(error);
+      record.outcome = reason;
+      throw new EventError(-32027, 'The callback did not verify.', { reason });
     } finally {
       this.verifications.delete(id);
+      this.observer?.exchange?.(room, record);
     }
     if (abort.signal.aborted || expiresAt <= Date.now()) throw new EventError(-32024, 'The room or subscription ended.');
     if (existing && this.subscriptions.get(id) === existing) {
@@ -220,6 +244,7 @@ export class WebhookHub {
     this.prune();
     this.verifications.get(id)?.abort();
     if (!this.remove(id)) throw new EventError(-32023, 'No matching webhook subscription.', { kind: 'subscription' });
+    return id;
   }
 
   publish(room: string, event: Occurrence) {
@@ -245,25 +270,35 @@ export class WebhookHub {
         const body = JSON.stringify(event ?? control);
         const id = event?.eventId ?? `msg_${randomUUID()}`;
         let phase: 'delivered' | 'declined' | 'failed' = 'failed';
-        for (const wait of [0, 1_000, 2_000]) {
+        const waits = [0, 1_000, 2_000];
+        for (const [index, wait] of waits.entries()) {
           if (wait) await delay(wait, undefined, { signal: subscription.abort.signal, ref: false });
           if (subscription.expiresAt <= Date.now()) break;
+          const headers = signedHeaders(subscription.secret, id, body, subscription.id);
+          const record: WebhookExchange = {
+            kind: 'event', name: subscription.name, subscriptionId: subscription.id, host: subscription.url.host,
+            headers: shown(headers), body, attempt: index + 1, outcome: index + 1 < waits.length ? 'retrying' : 'failed',
+          };
           try {
-            const response = await post(subscription.url, body, signedHeaders(subscription.secret, id, body, subscription.id), subscription.abort.signal, false);
+            const response = await post(subscription.url, body, headers, subscription.abort.signal, false);
+            record.status = response.status;
             if (response.status >= 200 && response.status < 300) {
-              phase = 'delivered';
+              phase = record.outcome = 'delivered';
               break;
             }
             if (response.status === 410 || response.status === 413) {
-              phase = 'declined';
+              phase = record.outcome = 'declined';
               break;
             }
-          } catch {
+          } catch (error) {
             if (subscription.abort.signal.aborted) return;
+            if (index + 1 === waits.length) record.outcome = callbackFailure(error);
+          } finally {
+            if (!subscription.abort.signal.aborted) this.observer?.exchange?.(subscription.room, record);
           }
         }
         if (subscription.abort.signal.aborted) return;
-        this.observer?.delivery(subscription.room, subscription.name, phase, event);
+        this.observer?.delivery(subscription.room, subscription.name, phase, event, subscription.id);
         subscription.cursor = cursor;
         subscription.queue.shift();
       }

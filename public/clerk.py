@@ -18,7 +18,7 @@ import uuid
 from urllib.error import HTTPError
 
 PROTOCOL = "2026-07-28"
-EVENTS = ("postoffice.customer", "sorting.timer", "street.happening")
+EVENTS = ("customer.status", "station.status", "office.incident")
 
 
 def sse_messages(response):

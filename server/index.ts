@@ -8,11 +8,12 @@ import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY, createMcpHandl
 import { z } from 'zod';
 import { runStandIn } from './clerk';
 import {
-  COMPLETE, EventError, RoomEvents, eventDefinitions, parseEventInput, pollInput, roomSlug,
+  COMPLETE, EventError, RoomEvents, eventDefinitions, invalidFilterArguments, parseEventInput, pollInput, roomSlug,
   streamInput, subscribeInput, unsubscribeInput, validateEventEnvelope, validateEventHeader,
 } from './events';
 import { PROTOCOL_VERSION, createOfficeMcp } from './mcp';
 import { EVENT_NAMES, OfficeRegistry, type Room } from './office';
+import { QuestTracker, type QuestAction } from './quest';
 import { WebhookHub } from './webhooks';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -26,10 +27,19 @@ const legacyEventMethods = new Set(['events/list', 'events/subscribe', 'events/u
 const eventMethods = new Set([...legacyEventMethods, 'events/poll', 'events/stream']);
 const happeningInput = z.enum(['goose', 'rush', 'rain', 'flicker', 'knock']);
 const triggerInput = z.discriminatedUnion('event', [
-  z.strictObject({ event: z.literal('postoffice.customer'), kind: z.enum(['arrived', 'grumbling', 'left']) }),
-  z.strictObject({ event: z.literal('sorting.timer'), kind: z.enum(['ready', 'jammed']), station: z.enum(['scale', 'press-1', 'press-2', 'chute']).optional() }),
-  z.strictObject({ event: z.literal('street.happening'), kind: z.enum(['goose', 'rush', 'rain', 'flicker', 'moths']) }),
+  z.strictObject({ event: z.literal('customer.status'), kind: z.enum(['arrived', 'grumbling', 'left']) }),
+  z.strictObject({ event: z.literal('station.status'), kind: z.enum(['ready', 'jammed']), station: z.enum(['scale', 'press-1', 'press-2', 'chute']).optional() }),
+  z.strictObject({ event: z.literal('office.incident'), kind: z.enum(['goose', 'rush', 'rain', 'flicker', 'moths']) }),
 ]);
+const questInput = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('mode'), mode: z.enum(['quest', 'sandbox']) }),
+  z.strictObject({ action: z.literal('select'), mission: z.enum(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']) }),
+  z.strictObject({ action: z.literal('drill'), drill: z.enum(['summon-cooper', 'goose-checkpoint', 'jam-drill', 'webhook-ping', 'webhook-offline']) }),
+  z.strictObject({ action: z.literal('skip-bonus') }),
+  z.strictObject({ action: z.literal('dismiss-feedback'), id: z.number().int().positive() }),
+  z.strictObject({ action: z.literal('reset') }),
+  z.strictObject({ action: z.literal('dev-skip') }),
+]) satisfies z.ZodType<QuestAction>;
 const mediaTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp',
@@ -50,6 +60,8 @@ interface OfficeOptions {
   now?: () => number;
   clerkShiftMs?: number;
   allowLocalWebhooks?: boolean;
+  /** How long Mission 6's "Fire in 10 seconds" waits; tests shorten it. */
+  offlineDelayMs?: number;
 }
 interface Rpc {
   jsonrpc?: string;
@@ -152,15 +164,32 @@ export async function startOffice(options: OfficeOptions = {}) {
       }
       else room?.removeClerk(id);
     },
-    delivery(slug, name, phase, event) {
+    exchange(slug, exchange) {
+      rooms.get(slug)?.room.quest?.onWebhookExchange(exchange);
+    },
+    delivery(slug, name, phase, event, subscriptionId) {
       const room = rooms.get(slug)?.room;
-      if (phase === 'delivered' && event) room?.recordDelivery(name, 'pushed', 1);
-      room?.wire({
+      if (!room) return;
+      const wire = room.wire({
         direction: 'out', method: 'webhook', summary: `${name} · ${phase}`,
         payload: { name, phase, ...event },
       });
+      if (phase === 'delivered' && event) {
+        room.recordDelivery(name, 'pushed', 1);
+        if (subscriptionId) room.quest?.onWebhookDelivered(subscriptionId, wire);
+      }
     },
   });
+  const offlineTimers = new Set<NodeJS.Timeout>();
+  // Fire Test Event: one office.incident, plus an event for any other webhook subscription in the room.
+  const fireTestEvent = (room: Room) => {
+    room.happening('flicker');
+    if (webhooks.count(room.slug, 'customer.status')) room.summonCooper();
+    if (webhooks.count(room.slug, 'station.status')) {
+      const error = room.trigger({ event: 'station.status', kind: 'ready' });
+      if (error) room.startJamDrill();
+    }
+  };
   let vite: Awaited<ReturnType<typeof import('vite')['createServer']>> | undefined;
   let bundled: Promise<string> | undefined;
   const html = options.html ?? (options.production
@@ -186,9 +215,21 @@ export async function startOffice(options: OfficeOptions = {}) {
     if (!events) {
       events = new RoomEvents(room, now);
       const eventChannel = events;
+      const quest = room.quest = new QuestTracker();
+      quest.dev = !options.production;
       rooms.set(room.slug, eventChannel);
       room.subscribe(event => {
-        if (event.deliveryCursor !== undefined) webhooks.publish(room.slug, eventChannel.occurrence(event));
+        if (event.deliveryCursor === undefined) return;
+        const occurrence = eventChannel.occurrence(event);
+        const evidence = () => room.wire({
+          direction: 'in', method: 'quest occurrence', summary: `${event.name} · ${event.data.kind}`, payload: occurrence,
+        });
+        if (event.name === 'office.incident' && event.data.kind !== 'closing' && event.data.kind !== 'fresh_shift' &&
+            quest.wantsCheckpoint() && room.streamCount(event.name) === 0) {
+          quest.captureCheckpoint(`${room.instance}:${event.deliveryCursor - 1}`, event.id, evidence());
+        }
+        quest.onOfficeEvent(event, evidence);
+        webhooks.publish(room.slug, occurrence);
       });
     }
     return events;
@@ -203,12 +244,13 @@ export async function startOffice(options: OfficeOptions = {}) {
     return room;
   };
   const handlers = new Map<string, ReturnType<typeof toNodeHandler>>();
-  const getMcpHandler = (origin: string, scopedRoom?: string) => {
-    const key = `${origin}|${scopedRoom ?? ''}`;
+  const getMcpHandler = (origin: string, scopedRoom: string | undefined, standIn: boolean) => {
+    const key = `${origin}|${scopedRoom ?? ''}|${standIn}`;
     let handler = handlers.get(key);
     if (!handler) {
       const mcp = createMcpHandler(() => createOfficeMcp({
         origin, scopedRoom, html,
+        isStandIn: standIn,
         openRoom: slug => {
           const room = openRoom(slug);
           if (!scopedRoom) activeRoomSlug = room.slug;
@@ -283,7 +325,7 @@ export async function startOffice(options: OfficeOptions = {}) {
     const scopedRoom = scoped?.[1];
     const action = scoped?.[2];
     const mcp = url.pathname === '/mcp' || Boolean(scopedRoom && action === 'mcp');
-    const api = scopedRoom && action && ['state', 'log', 'stand-in', 'bell', 'happening', 'trigger', 'reset', 'control'].includes(action);
+    const api = scopedRoom && action && ['state', 'log', 'stand-in', 'bell', 'happening', 'trigger', 'reset', 'control', 'quest'].includes(action);
     if (mcp || scopedRoom || url.pathname.startsWith('/mcp/assets/')) {
       cors(res);
       res.setHeader('Referrer-Policy', 'no-referrer');
@@ -307,6 +349,7 @@ export async function startOffice(options: OfficeOptions = {}) {
         }
       }
       const rpc = body as Rpc | undefined;
+      const standIn = req.headers['x-post-office-clerk'] === 'stand-in';
       const version = firstHeader(req.headers['mcp-protocol-version']);
       const envelopeVersion = (rpc?.params?._meta as Record<string, unknown> | undefined)?.[PROTOCOL_VERSION_META_KEY];
       const modern = (version !== undefined && version >= PROTOCOL_VERSION)
@@ -314,7 +357,7 @@ export async function startOffice(options: OfficeOptions = {}) {
       if (rpc?.method && (modern ? eventMethods : legacyEventMethods).has(rpc.method)) {
         const method = rpc.method;
         const envelope = modern ? COMPLETE : {};
-        let webhookRoom: Room | undefined;
+        let eventRoom: Room | undefined;
         try {
           if (rpc.jsonrpc !== '2.0' || (typeof rpc.id !== 'string' && typeof rpc.id !== 'number')) {
             throw new EventError(-32600, 'An event request must have a JSON-RPC ID.', undefined, 400);
@@ -327,9 +370,11 @@ export async function startOffice(options: OfficeOptions = {}) {
           }
           if (method === 'events/list') {
             parseEventInput(z.object({ cursor: z.string().nullish() }).optional(), rpc.params);
-            rooms.get(scopedRoom ?? activeRoomSlug ?? '')?.room.wire({
-              direction: 'in', method, summary: method, payload: {},
-            });
+            const room = rooms.get(scopedRoom ?? activeRoomSlug ?? '')?.room;
+            if (room) {
+              const wire = room.wire({ direction: 'in', method, summary: method, payload: {} });
+              if (!standIn) room.quest?.onEventsList(Boolean(scopedRoom), wire);
+            }
             json(res, { jsonrpc: '2.0', id: rpc.id, result: { ...envelope, events: eventDefinitions(Boolean(scopedRoom), !modern) } });
             return;
           }
@@ -340,55 +385,68 @@ export async function startOffice(options: OfficeOptions = {}) {
           const slug = scopedRoom ?? input.arguments?.room;
           const events = slug && rooms.get(slug);
           if (!events) throw new EventError(-32024, 'Use the room event filter from open_post_office.');
+          const room = eventRoom = events.room;
           const name = events.authorize(input.name, input.arguments, !scopedRoom);
-          const room = events.room;
           if (method === 'events/stream') {
             events.stream(req, res, rpc.id, name, streamInput.parse(input));
             return;
           }
           let result: object = envelope;
+          let webhookId: string | undefined;
+          let removedId: string | undefined;
           if (method === 'events/poll') {
             const poll = pollInput.parse(input);
             const page = events.poll(name, poll);
             const quiet = page.events.length === 0;
             room.wire({ direction: 'in', method, summary: name, quiet, payload: { name, cursor: poll.cursor ?? null } });
-            room.wire({
+            const wire = room.wire({
               direction: 'out', method: 'events/poll result', summary: name + ' · ' + page.events.length + ' events', quiet,
               payload: { name, cursor: page.cursor, events: page.events, truncated: page.truncated },
             });
+            if (!standIn) room.quest?.onPollResult(name, poll.cursor, page, wire);
             json(res, { jsonrpc: '2.0', id: rpc.id, result: page });
             return;
           }
-          webhookRoom = room;
           room.wire({
             direction: 'in', method, summary: name,
             payload: { name, ...('cursor' in input ? { cursor: input.cursor } : {}) },
           });
           if (method === 'events/subscribe') {
             const subscription = subscribeInput.parse(input);
-            result = {
-              ...envelope,
-              ...await webhooks.subscribe(room.slug, name, subscription, () => {
-                const replay = events.replay(name, subscription.cursor, subscription.maxAgeMs);
-                return { ...replay, events: replay.events.map(event => events.occurrence(event)) };
-              }, room.expiresAt),
-            };
+            const registered = await webhooks.subscribe(room.slug, name, subscription, () => {
+              const replay = events.replay(name, subscription.cursor, subscription.maxAgeMs);
+              return { ...replay, events: replay.events.map(event => events.occurrence(event)) };
+            }, room.expiresAt);
+            webhookId = registered.id;
+            result = { ...envelope, ...registered };
           } else {
-            webhooks.unsubscribe(room.slug, name, unsubscribeInput.parse(input).delivery.url);
+            removedId = webhooks.unsubscribe(room.slug, name, unsubscribeInput.parse(input).delivery.url);
           }
-          room.wire({ direction: 'out', method: method + ' result', summary: name, payload: result });
+          const wire = room.wire({ direction: 'out', method: method + ' result', summary: name, payload: result });
+          if (webhookId && !standIn) room.quest?.onWebhookSubscribed(webhookId, wire);
+          if (removedId && !standIn) room.quest?.onWebhookUnsubscribed(removedId);
           json(res, { jsonrpc: '2.0', id: rpc.id, result });
         } catch (error) {
           if (!(error instanceof EventError)) throw error;
-          webhookRoom?.wire({
-            direction: 'out', method: method + ' result', summary: String(rpc.params?.name),
-            payload: { isError: true, code: error.code, text: error.message },
-          });
+          const filterError = (error.code === -32024 && /filter/.test(error.message))
+            || (error.code === -32602 && method !== 'events/list' && invalidFilterArguments(rpc.params?.arguments));
+          const candidate = rpc.params?.arguments as { room?: unknown } | undefined;
+          const fallback = scopedRoom ?? (typeof candidate?.room === 'string' && rooms.has(candidate.room) ? candidate.room : activeRoomSlug);
+          const room = eventRoom ?? (filterError ? rooms.get(fallback ?? '')?.room : undefined);
+          if (room) {
+            const wire = room.wire({
+              direction: 'out', method: method + ' result', summary: String(rpc.params?.name ?? method),
+              payload: { isError: true, code: error.code, text: error.message },
+            });
+            if (filterError && !standIn) room.quest?.onEventError(wire);
+            else if (!standIn && method === 'events/unsubscribe' && error.code === -32023) room.quest?.onUnsubscribeMissing(wire);
+            else if (!standIn && method === 'events/subscribe' && error.code === -32027) room.quest?.onChallengeFailed(wire);
+          }
           rpcError(res, rpc.id, error);
         }
         return;
       }
-      await getMcpHandler(origin, scopedRoom)(req, res, body);
+      await getMcpHandler(origin, scopedRoom, standIn)(req, res, body);
       return;
     }
 
@@ -420,6 +478,83 @@ export async function startOffice(options: OfficeOptions = {}) {
       }
       if (req.method !== 'POST' || action === 'state' || action === 'log') throw new HttpError(405, 'Method not allowed.');
       const raw = await readJson(req);
+      if (action === 'quest') {
+        const input = questInput.safeParse(raw);
+        if (!input.success) throw new HttpError(400, 'Invalid quest action.');
+        if (room.expiresAt <= now()) throw new HttpError(410, 'This room has expired.');
+        const quest = room.quest!;
+        switch (input.data.action) {
+          case 'mode':
+            quest.setMode(input.data.mode);
+            break;
+          case 'select':
+            if (!quest.select(input.data.mission)) throw new HttpError(409, 'Complete the preceding missions first.');
+            break;
+          case 'skip-bonus':
+            if (!quest.skipBonus()) throw new HttpError(409, 'Complete Missions 1–5 before skipping the bonus.');
+            break;
+          case 'dev-skip':
+            if (!quest.dev) throw new HttpError(403, 'Skipping missions only works on a dev server.');
+            quest.devSkip();
+            break;
+          case 'reset':
+            quest.reset();
+            break;
+          case 'dismiss-feedback':
+            quest.dismissFeedback(input.data.id);
+            break;
+          case 'drill': {
+            if (quest.mode !== 'quest') throw new HttpError(409, 'Switch to Quest to run a drill.');
+            switch (input.data.drill) {
+              case 'summon-cooper':
+                room.summonCooper();
+                break;
+              case 'goose-checkpoint': {
+                room.tick();
+                const cursor = `${room.instance}:${room.deliveryCursor('office.incident')}`;
+                room.happening('goose');
+                const event = room.deliveryHistory('office.incident').findLast(entry => entry.data.kind === 'goose')!;
+                const wire = room.wire({
+                  direction: 'in', method: 'quest drill', summary: 'Space Goose checkpoint',
+                  payload: { cursor, occurrence: attach(room).occurrence(event) },
+                });
+                quest.captureCheckpoint(cursor, event.id, wire);
+                break;
+              }
+              case 'jam-drill':
+                room.startJamDrill();
+                break;
+              case 'webhook-ping':
+                fireTestEvent(room);
+                break;
+              case 'webhook-offline': {
+                // Fire later, so the player can disconnect first and see the webhook still deliver.
+                const delayMs = options.offlineDelayMs ?? 10_000;
+                if (!quest.armOffline(Date.now() + delayMs)) break;
+                const timer = setTimeout(() => {
+                  offlineTimers.delete(timer);
+                  if (!rooms.has(room.slug)) return;
+                  const quietMs = Math.round(delayMs * 0.6);
+                  const connected = room.streams > 0 || Date.now() - room.lastClientRequestAt < quietMs;
+                  const subscribed = webhooks.count(room.slug, 'office.incident') > 0;
+                  const wire = room.wire({
+                    direction: 'in', method: 'quest drill', summary: 'Delayed webhook test',
+                    payload: { connected, subscribed, openStreams: room.streams },
+                  });
+                  quest.offlineFired(connected, subscribed, wire);
+                  fireTestEvent(room);
+                }, delayMs);
+                timer.unref();
+                offlineTimers.add(timer);
+                break;
+              }
+            }
+            break;
+          }
+        }
+        json(res, state());
+        return;
+      }
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'Invalid control request.');
       const input = raw as { action?: string; type?: string; kind?: string; enabled?: boolean; mode?: 'push' | 'poll' };
       const control = action === 'control' ? input.action : action;
@@ -551,6 +686,7 @@ export async function startOffice(options: OfficeOptions = {}) {
     for (const clerk of standIns.values()) clerk.abort.abort();
     for (const events of rooms.values()) events.close();
     webhooks.close();
+    for (const timer of offlineTimers) clearTimeout(timer);
     const stopped = new Promise<void>((done, reject) => http.close(error => error ? reject(error) : done()));
     http.closeIdleConnections();
     await Promise.all([stopped, vite?.close(), ...[...standIns.values()].map(clerk => clerk.done)]);

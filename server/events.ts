@@ -14,6 +14,7 @@ const filter = z.strictObject({
   subscription_key: z.string().regex(/^[a-f0-9]{64}$/),
 });
 const optionalFilter = filter.partial();
+export const invalidFilterArguments = (args: unknown) => args !== undefined && !optionalFilter.safeParse(args).success;
 const base = z.object({ name: z.string().min(1), arguments: optionalFilter.optional() });
 const replayInput = base.extend({ cursor: z.string().max(512).nullish(), maxAgeMs: z.number().int().nonnegative().nullish() });
 export const pollInput = replayInput.extend({ maxEvents: z.number().int().positive().nullish() });
@@ -25,23 +26,24 @@ export const subscribeInput = replayInput.extend({
 export const unsubscribeInput = base.extend({ delivery: z.object({ mode: z.literal('webhook').optional(), url: z.string().max(2048) }) });
 
 const eventDetails = {
-  'postoffice.customer': {
-    description: 'A customer arrives, becomes impatient, or leaves.',
+  'customer.status': {
+    description: 'A customer’s status changed: they arrived at the counter, are running out of patience, or left.',
     payload: {
       kind: { type: 'string', enum: ['arrived', 'grumbling', 'left'] },
       customer_id: { type: 'string' }, name: { type: 'string' }, item: { type: 'string' },
       patience_s: { type: 'integer' },
     },
   },
-  'sorting.timer': {
-    description: 'A sorting station has finished or jammed.',
+  'station.status': {
+    description: 'A sorting station’s status changed: its order is ready to hand over, or it jammed.',
     payload: {
-      station: { type: 'string' }, item: { type: 'string' },
+      station: { type: 'string', enum: ['scale', 'press-1', 'press-2', 'chute'] }, item: { type: 'string' },
       state: { type: 'string', enum: ['ready', 'jammed'] },
+      customer_id: { type: ['string', 'null'], description: 'The customer who ordered the item, if they are still waiting.' },
     },
   },
-  'street.happening': {
-    description: 'Something at the orbital counter interrupts the shift.',
+  'office.incident': {
+    description: 'Something disrupted the post office: a space goose, a mail rush, meteor rain, a power flicker, space moths, or the shift closing or restarting.',
     payload: { kind: { type: 'string' }, text: { type: 'string' } },
   },
 };
@@ -138,16 +140,16 @@ export class RoomEvents {
     const data = event.data;
     let payload: Record<string, unknown>;
     switch (event.name) {
-      case 'postoffice.customer': {
+      case 'customer.status': {
         const { kind, customer_id, name, item, patience_s, about } = data;
         payload = { kind, customer_id, name, item,
           ...(patience_s === undefined ? {} : { patience_s }), ...(about === undefined ? {} : { about }) };
         break;
       }
-      case 'sorting.timer':
-        payload = { station: data.station, item: data.item, state: data.kind };
+      case 'station.status':
+        payload = { station: data.station, item: data.item, state: data.kind, customer_id: data.customer_id ?? null };
         break;
-      case 'street.happening':
+      case 'office.incident':
         payload = { kind: data.kind, text: data.detail };
         break;
     }
@@ -208,6 +210,7 @@ export class RoomEvents {
     const heartbeatMs = Math.max(1_000, Math.min(30_000, input.heartbeatMs || 15_000));
     const _meta = { [SUBSCRIPTION_ID_META_KEY]: id };
     const clerk = req.headers['x-post-office-clerk'];
+    const quest = clerk === 'stand-in' ? undefined : this.room.quest;
     const streamId = this.room.streamOpened(name, typeof clerk === 'string' ? clerk.slice(0, 100) : undefined);
     const stream = ++this.nextStream;
     const cursor = input.cursor ?? (typeof lastId === 'string' ? lastId : null);
@@ -234,11 +237,17 @@ export class RoomEvents {
       clearTimeout(timer);
       timer = setTimeout(() => notify('heartbeat', { cursor: this.cursor(this.room.deliveryCursor(name)) }, true), heartbeatMs);
       timer.unref();
-      this.room.wire({ direction: 'out', method: `notifications/events/${kind}`, summary: `${name} · ${kind}`, quiet, payload: { ...params, stream } });
-      if (kind === 'event') this.room.recordDelivery(name, 'pushed', 1);
+      const wire = this.room.wire({ direction: 'out', method: `notifications/events/${kind}`, summary: `${name} · ${kind}`, quiet, payload: { ...params, stream } });
+      if (kind === 'active') quest?.onStreamOpened(name, wire);
+      return wire;
     };
     const eventFrame = (event: OfficeEvent) => {
-      if (event.name === name && event.deliveryCursor !== undefined) notify('event', { ...this.occurrence(event) });
+      if (event.name !== name || event.deliveryCursor === undefined) return;
+      const occurrence = this.occurrence(event);
+      const wire = notify('event', { ...occurrence });
+      if (!wire) return;
+      this.room.recordDelivery(name, 'pushed', 1);
+      quest?.onEventPushed(occurrence, event.deliveryCursor, wire);
     };
     const unsub = this.room.subscribe(eventFrame);
     const disconnect = () => {
