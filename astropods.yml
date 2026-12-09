@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://astropods.com/schema/package.json
+spec: blueprint/v1
+name: mcp-events-post-office
+
+agent:
+  build:
+    context: .
+    dockerfile: Dockerfile
+  ports:
+    # Not a frontend port: MCP clients can't complete platform sign-in, and a
+    # non-frontend exposed port is public. The public URL is ASTRO_EXT_URL_MCP.
+    mcp:
+      port: 8080
+      protocol: http
+      expose: true
+  healthcheck:
+    path: /health
+
+dev:
+  command: node --import tsx server/index.ts --production
+  watch: [server]

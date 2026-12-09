@@ -286,6 +286,8 @@ npm run demo:mcp     # Build + local dual-origin MCP App host at http://127.0.0.
 
 For production builds (`npm run build && npm start`), set `HOST` and `PORT` as needed. Behind a reverse proxy, forward `X-Forwarded-Proto` and `X-Forwarded-Host` (or set `POST_OFFICE_ORIGIN`) so widget links and CSP headers match your public HTTPS origin. Rooms live in memory and reset on container restart.
 
+On [Astropods](https://docs.astropods.com), `astropods.yml` and `Dockerfile` run the same server on a public, non-frontend port named `mcp`. The server picks up its origin from `ASTRO_EXT_URL_MCP`. Run `ast project start` locally, or `ast deploy` to host it.
+
 ```sh
 npm run build        # Typecheck + standalone, single-file MCP App, and MCP Host bundles
 npm test             # 49 Vitest unit & protocol tests (push, poll, webhooks, triggers)

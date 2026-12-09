@@ -701,7 +701,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const office = await startOffice({
     port: Number(process.env.PORT ?? 5277),
     host: process.env.HOST ?? '127.0.0.1',
-    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN,
+    publicOrigin: process.env.POST_OFFICE_ORIGIN || process.env.PUBLIC_ORIGIN || process.env.ASTRO_EXT_URL_MCP,
     fallbackOrigin: vercelHost ? `https://${vercelHost}` : undefined,
     production: process.argv.includes('--production'),
     allowLocalWebhooks: process.env.POST_OFFICE_LOCAL_WEBHOOKS === '1' ? true : undefined,
