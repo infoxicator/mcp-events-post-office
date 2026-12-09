@@ -136,7 +136,7 @@ test('discovery and legacy initialization advertise the office and the Events ex
   expect(discover.result).toMatchObject({
     supportedVersions: [PROTOCOL_VERSION],
     capabilities: { events: {}, tools: {}, resources: {}, extensions: { [EVENTS_EXTENSION]: {} } },
-    instructions: expect.stringContaining('subscribe to postoffice.customer, sorting.timer, and street.happening'),
+    instructions: expect.stringContaining('subscribe to customer.status, station.status, and office.incident'),
     resultType: 'complete', cacheScope: 'private', ttlMs: 0,
     _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO },
   });
@@ -231,7 +231,9 @@ test('events/list advertises all three room schemas and webhook filter requireme
       customer_id: stringProp, name: stringProp, item: stringProp, patience_s: { type: 'integer' },
     } },
     { type: 'object', properties: {
-      station: stringProp, item: stringProp, state: { type: 'string', enum: ['ready', 'jammed'] },
+      station: { type: 'string', enum: ['scale', 'press-1', 'press-2', 'chute'] }, item: stringProp,
+      state: { type: 'string', enum: ['ready', 'jammed'] },
+      customer_id: { type: ['string', 'null'], description: expect.any(String) },
     } },
     { type: 'object', properties: { kind: stringProp, text: stringProp } },
   ]);
@@ -250,7 +252,7 @@ test('events/list advertises all three room schemas and webhook filter requireme
 
 test('modern routing validates HTTP headers, envelope, JSON-RPC method, and event inputs', async () => {
   const room = 'protocol-envelope';
-  const name = 'sorting.timer';
+  const name = 'station.status';
   const cases: { method: string; params: Record<string, unknown>; headers?: Record<string, string | null>; meta?: object; status: number; code: number }[] = [
     { method: 'events/list', params: {}, headers: { 'Mcp-Protocol-Version': null }, status: 400, code: -32020 },
     { method: 'events/list', params: {}, headers: { 'Mcp-Method': null }, status: 400, code: -32020 },
@@ -397,7 +399,7 @@ test('all counter tools return modern results and log the call and domain outcom
 
 test('SSE sends active, replay, live events and heartbeats and cleans up on disconnect', async () => {
   const room = 'push-parcel';
-  const name = 'street.happening';
+  const name = 'office.incident';
   const bootstrap = await rpc('events/poll', { name, arguments: {}, cursor: null }, { room });
   await act(room, 'happening', { type: 'flicker' });
   const push = await stream(room, name, { cursor: bootstrap.result?.cursor });
@@ -441,7 +443,7 @@ test('SSE sends active, replay, live events and heartbeats and cleans up on disc
 test('polling filters and pages events by cursor and rejects mismatched routing', async () => {
   const room = 'poll-mail';
   const { event_filter } = await open(room);
-  const filter = { name: 'street.happening', arguments: event_filter };
+  const filter = { name: 'office.incident', arguments: event_filter };
   const initial = await rpc('events/poll', { ...filter, cursor: null, maxEvents: null, maxAgeMs: null });
   expect(initial.result).toMatchObject({
     events: [], truncated: false, cursor: expect.stringMatching(/^[a-f0-9]{8}:0$/), hasMore: false,
@@ -481,7 +483,7 @@ test('all mapped customer, timer, and street payloads agree across poll and push
   const room = 'event-payloads';
   const sim = office.registry.get(room);
   expect((await act(room, 'bell')).customers).toEqual([]);
-  expect(sim.deliveryHistory('street.happening')).toEqual([]);
+  expect(sim.deliveryHistory('office.incident')).toEqual([]);
   const before = await Promise.all(EVENT_NAMES.map(name => poll(room, name)));
   const { customers: [customer] } = await act(room, 'bell');
   expect(customer.item).toBe('postcard');
@@ -512,9 +514,10 @@ test('all mapped customer, timer, and street payloads agree across poll and push
     { kind: 'left', customer_id: customer.id, name: customer.name, item: 'postcard' },
   ]);
   expect(timers).toEqual([
-    { state: 'ready', station: 'scale', item: 'postcard' },
-    { state: 'ready', station: 'press-1', item: 'airmail' },
-    { state: 'jammed', station: 'press-1', item: 'airmail' },
+    // customer_id names whose order it is, or null when nobody waiting ordered that item.
+    { state: 'ready', station: 'scale', item: 'postcard', customer_id: customer.id },
+    { state: 'ready', station: 'press-1', item: 'airmail', customer_id: null },
+    { state: 'jammed', station: 'press-1', item: 'airmail', customer_id: null },
   ]);
   expect(street).toEqual([
     { kind: 'goose', text: expect.stringContaining('stole the postcard') },
@@ -555,7 +558,7 @@ test('all mapped customer, timer, and street payloads agree across poll and push
 
 test('push resumes after disconnect and emits one closing event before unwatched standby', async () => {
   const room = 'closing-push';
-  const name = 'street.happening';
+  const name = 'office.incident';
   const first = await stream(room, name);
   const initial = (await first.next()).params?.cursor;
   first.close();
@@ -585,19 +588,19 @@ test('push resumes after disconnect and emits one closing event before unwatched
 test('poll keeps the newest 200 occurrences per channel and reports retention gaps', async () => {
   const room = 'retained-cursors';
   const sim = office.registry.get(room);
-  const before = await poll(room, 'street.happening');
+  const before = await poll(room, 'office.incident');
   for (let i = 0; i < 205; i++) sim.happening('goose');
   sim.arrive();
-  const replay = await poll(room, 'street.happening', { cursor: before.result?.cursor });
+  const replay = await poll(room, 'office.incident', { cursor: before.result?.cursor });
   expect(replay.result).toMatchObject({ truncated: true, hasMore: false, cursor: `${sim.instance}:205` });
   expect(replay.result?.events).toHaveLength(200);
   expect(replay.result?.events[0]).toMatchObject({ eventId: `ev-${sim.instance}-6` });
-  expect((await poll(room, 'postoffice.customer')).result?.cursor).toBe(`${sim.instance}:1`);
+  expect((await poll(room, 'customer.status')).result?.cursor).toBe(`${sim.instance}:1`);
 });
 
 test('room expiry sends closing, stream termination, and completion in order', async () => {
   const room = 'expiry-stream';
-  const name = 'street.happening';
+  const name = 'office.incident';
   const push = await stream(room, name, { id: 920 });
   try {
     expect(await push.next()).toMatchObject({ method: 'notifications/events/active' });
@@ -625,7 +628,7 @@ test('room expiry sends closing, stream termination, and completion in order', a
 
 test('SEP-3415 webhooks verify signatures, refresh the same subscription and keep a clerk present', async () => {
   const room = 'webhook-express';
-  const name = 'street.happening';
+  const name = 'office.incident';
   const key = randomBytes(32);
   const secret = 'whsec_' + key.toString('base64');
   const messages: { body: Record<string, unknown>; subscription?: string; valid: boolean }[] = [];
@@ -843,8 +846,8 @@ test('the stand-in processes and dispatches a customer through loopback MCP requ
     }, { timeout: 2_500 });
     const log = await fetch(`${office.origin}/r/${room}/log`).then(response => response.json());
     expect(log.entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ method: 'events/stream', summary: 'sorting.timer' }),
-      expect.objectContaining({ method: 'notifications/events/event', payload: expect.objectContaining({ name: 'sorting.timer' }) }),
+      expect.objectContaining({ method: 'events/stream', summary: 'station.status' }),
+      expect.objectContaining({ method: 'notifications/events/event', payload: expect.objectContaining({ name: 'station.status' }) }),
       expect.objectContaining({ method: 'tools/call', summary: 'process' }),
       expect.objectContaining({ method: 'tools/call', summary: 'dispatch' }),
       expect.objectContaining({ method: 'tools/call', summary: 'say', payload: { name: 'say', arguments: { text: 'Welcome to the counter, Mint.' } } }),
@@ -884,8 +887,8 @@ test('the poll stand-in resumes cursors, greets and soothes customers, clears a 
     }, { timeout: 4_000 });
     const entries = (await wire(room)).entries;
     expect(entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ method: 'events/poll', quiet: true, payload: { name: 'sorting.timer', cursor: null } }),
-      expect.objectContaining({ method: 'events/poll', quiet: false, payload: { name: 'sorting.timer', cursor: expect.stringMatching(/^[a-f0-9]{8}:2$/) } }),
+      expect.objectContaining({ method: 'events/poll', quiet: true, payload: { name: 'station.status', cursor: null } }),
+      expect.objectContaining({ method: 'events/poll', quiet: false, payload: { name: 'station.status', cursor: expect.stringMatching(/^[a-f0-9]{8}:2$/) } }),
       expect.objectContaining({ method: 'tools/call', payload: { name: 'clear', arguments: { station: 'chute' } } }),
       expect.objectContaining({ method: 'tools/call', payload: { name: 'say', arguments: { text: 'Welcome to the counter, Mint.' } } }),
       expect.objectContaining({ method: 'tools/call', payload: { name: 'say', arguments: { text: expect.any(String), customer_id: waiting.id } } }),

@@ -23,15 +23,18 @@ Inspired by the [MCP Events Test Kitchen](https://huggingface.co/spaces/olaservo
 
 ## Play the Postman Workbench Quest
 
-Use one **MCP Request** tab for the counter app, scripts, and all three event delivery modes.
+Use one **MCP Request** tab for the counter app, scripts, and all three event delivery modes. The quest assumes you start from a collection with a saved **Space Post Office** MCP request: **HTTP**, the root endpoint `https://mcp-events-post-office.vercel.app/mcp` (or `http://127.0.0.1:5277/mcp` locally), and the starter script below in **Scripts → After response**.
 
-1. Save the request in a **Collection**. Select **HTTP** and enter the root endpoint `https://mcp-events-post-office.vercel.app/mcp`, or `http://127.0.0.1:5277/mcp` when running the server locally. In **Settings → MCP protocol version**, select `Auto` or `2026-07-28`.
-2. Paste the starter script below into **Scripts → After response**. It uses `pm.collectionVariables.set(...)` because the Events form validates **Arguments** using Collection or active Environment variables. Run-local `pm.variables.set(...)` values are unavailable to that form. To use an active Environment, change `const scope = pm.collectionVariables` to `const scope = pm.environment`.
-3. Click **Connect**. In **Message → Capabilities → Tools**, select `open_post_office` and click **Run**. In **Response → Preview**, click **Pin app so new events don't replace it**. Keep the root endpoint connected during the quest so the Preview stays pinned.
-4. Select **Quest** and follow the missions in the pinned app. If you started in a standalone room, pass its copied `{"room":"<slug>"}` arguments to `open_post_office` to attach to the same room. If you use the room-scoped `/r/<room>/mcp` endpoint, open **Message → Capabilities → Events** to list events and run `look` with `{}` to capture the same variables.
+1. Open the request and click **Connect**.
+2. In **Message → Tools**, open the **Start a post office shift** tool, leave `room` empty, and click **Run**. To return to the same room later, run it with `room` = `{{office_room}}`; leaving it empty starts a new room.
+3. In **Response → Preview**, click **Pin app so new events don't replace it**, then follow the missions in the pinned app.
+
+To fill a tool or event field, type `{{` and pick the variable from the list. You can also copy each mission's JSON from **Prefer pasting JSON?** and paste it into the JSON editor on the right of **Message**.
 
 <details>
-<summary>Starter script for Scripts → After response</summary>
+<summary>Setting up the request yourself? Starter script for Scripts → After response</summary>
+
+Save the request in a collection first. The script uses `pm.collectionVariables` because the **Events** form reads collection or active Environment variables. To use an Environment, change `pm.collectionVariables` to `pm.environment`.
 
 ```js
 // Save the MCP Request in a Collection before running this script.
@@ -88,24 +91,76 @@ if (pm.request.method === "tools/call" &&
         }
     }
 }
+
+// Remember whose order went onto which station, so Hand over and Clear use the right IDs.
+if (pm.request.method === "tools/call" && name === "process") {
+    const station = result && !result.isError && result.structuredContent;
+    pm.test("process put the order on a station", () => {
+        pm.expect(Boolean(station && station.id)).to.equal(true);
+    });
+    if (station && station.id) {
+        save("office_order_station", station.id);
+        save("office_order_customer_id", station.customerId);
+    }
+}
 ```
 
 </details>
 
 | Mission | What to do |
 | --- | --- |
-| 1. Launch & Pin the App | Run `open_post_office`, pin the app, and run `look` with `{"room":"{{office_room}}"}` to clock in. |
-| 2. Wire Variables to Push | In **Message → Capabilities → Events**, choose `postoffice.customer` and set `delivery` to `push`. In **Arguments**, enter `{{office_filter_room}}` for `room` and `{{office_subscription_key}}` for `subscription_key`. Click **Subscribe**, then **Summon Cooper** in the app. |
-| 3. Scripted Tool Loop | Subscribe to `sorting.timer` with `delivery` set to `push` and the same **Arguments**. Run `look`, then `process` with `{{office_item}}`. Wait for `state: "ready"`, then run `dispatch` with `{{office_customer_id}}`. |
-| 4. Cursor Time Travel | Keep `street.happening` unsubscribed. Click **Trigger Space Goose**, then **Copy Cursor**. Set `delivery` to `poll`, fill in **Arguments**, paste the literal cursor into **Subscription options → cursor**, and click **Subscribe** to replay the event. |
-| 5. Station Jam Drill | Click **Start Jam Drill**, then run `look` again. Run `say` with `{{office_customer_id}}` and `clear` with `{{office_jammed_station}}`. |
-| 6. Signed Webhooks Boss | Set `delivery` to `webhook` on `street.happening` and enter the same **Arguments**. Leave `url` blank in Postman Desktop to use the managed callback (**Setting up a Postman callback URL…**), or use `{{office_callback_url}}` with your own HTTPS forwarder and signing secret. Click **Fire Test Event** after **Subscribed**. Choose **Skip Bonus (Graduate)** if the callback is unavailable. |
+| 1. Launch & Pin the App | Open the post office, pin the app, then run the **Check the counter** tool with `room` = `{{office_room}}`. |
+| 2. Wire Variables to Push | **Message → Events** → `customer.status`, leave `delivery` on `push`. In **Arguments**, set `room` = `{{office_filter_room}}` and `subscription_key` = `{{office_subscription_key}}`. Click **Subscribe**, then **Summon Cooper** in the app. The server pushes the arrival to you. |
+| 3. Scripted Tool Loop | Subscribe to `station.status` with the same arguments, but set `delivery` to `poll`. Postman polls every few seconds. Run the **Check the counter** tool, then the **Start sorting an order** tool with `item` = `{{office_item}}`. The script saves the order's station and customer as `{{office_order_station}}` and `{{office_order_customer_id}}`. When a `station.status` event with `state: ready` arrives for that station, run the **Hand over a ready order** tool with `customer_id` = `{{office_order_customer_id}}`. Stamper and Rocket Chute orders jam after 30 seconds; if that happens, run the **Clear a jammed station** tool with `station` = `{{office_order_station}}`. Every tool call also needs `room` = `{{office_room}}`. |
+| 4. Cursor Time Travel | A cursor is a bookmark in the server's event log. Click **Trigger Space Goose** to bookmark the log just before a goose event. On `office.incident`, set `delivery` to `poll`, fill **Arguments**, paste the copied cursor into **Subscription options → cursor**, and click **Subscribe**. The server replays the goose you missed. |
+| 5. Station Jam Drill | Click **Start Jam Drill**: a customer starts grumbling and a station jams. Run the **Check the counter** tool, then the **Talk to a customer** tool with `customer_id` = `{{office_customer_id}}`. This calms the customer and adds 15 seconds before they leave. Run the **Clear a jammed station** tool with `station` = `{{office_jammed_station}}` to free the station. Every tool call also needs `room` = `{{office_room}}`. |
+| 6. Signed Webhooks Boss | Unsubscribe `office.incident` if it's still polling from Mission 4. Set `delivery` to `webhook`, fill **Arguments**, and leave `url` as it is: Postman Desktop provides the callback URL and signing secret. Click **Subscribe**. The server sends a signed challenge and Postman echoes it back. Click **Fire Test Event** to get a signed delivery. Then click **Fire in 10 seconds** and **Disconnect** Postman: the event still reaches the callback, because webhooks don't need a connection. The app's **Webhook log** shows every request the server sent, with its `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers. Choose **Skip Bonus (Graduate)** if you're not on Postman Desktop. |
 
-In **Response → Timeline**, select an `events / <event name>` row and open **JSON** to inspect the occurrence. Hover **Subscribed** to reveal **Unsubscribe**. Postman resolves variables in tool and event arguments, event names, and `webhook.url`. Use literal values for `cursor`, `heartbeatMs`, `maxAgeMs`, `maxEvents`, `ttlMs`, and `receiverPort`.
+Each delivered event shows up as an `events / <event name>` row in the Response list. Hover **Subscribed** to reveal **Unsubscribe**.
 
-The checklist advances from real tool and event traffic. Use **Inspect in Wire log** to open the frame behind a hint. **Sandbox** hides the campaign and pauses quest tracking. **Replay Quest** resets the campaign in the current room, including its quest totals, while existing connections stay open.
+The checklist advances from real tool and event traffic. Use **Inspect in Wire log** to open the frame behind a hint. **Sandbox** is free play: the same post office and MCP server with no missions, checks, or hints. Trigger any event and call any tool; your quest progress is kept for when you switch back. **Replay Quest** resets the campaign in the current room, including its quest totals, while existing connections stay open.
 
 ---
+
+## MCP Events in five minutes
+
+This section applies to any MCP client, not just Postman. The quest walks through each part in order.
+
+**What they are.** MCP Events let a server tell a client that something happened, so the client doesn't have to keep asking. This server implements SEP-3415: it advertises the `io.modelcontextprotocol/events` extension and needs protocol version `2026-07-28`.
+
+**Discovery.** The client calls `events/list`. Each entry describes one event:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | For example `station.status` |
+| `description` | What the event is for |
+| `delivery` | The modes it supports: `push`, `poll`, `webhook` |
+| `inputSchema` | Subscription arguments. Here they act as a filter (`room`, `subscription_key`) so you only get your own room's events. |
+| `payloadSchema` | The shape of each occurrence's `data` |
+
+**An occurrence.** Every event that fires has an `eventId`, `name`, `timestamp`, `data`, and a `cursor`, which marks its place in the event log:
+
+```json
+{
+  "eventId": "ev-…",
+  "name": "station.status",
+  "timestamp": "2026-12-09T12:00:00.000Z",
+  "data": { "station": "scale", "item": "postcard", "state": "ready" },
+  "cursor": "…:42"
+}
+```
+
+**Three ways to receive events.**
+
+| Mode | Method | How it works | Pick it when |
+| --- | --- | --- | --- |
+| Push | `events/stream` | The reply is an SSE stream. It opens with `notifications/events/active`, then sends each occurrence as `notifications/events/event`, with `notifications/events/heartbeat` while quiet. The subscription ID is in `_meta`. | You need the lowest delay and can keep a connection open, as in live UIs or agents during a session. |
+| Poll | `events/poll` | Ordinary request and response. Send a `cursor` and get back `events`, the next `cursor`, `hasMore`, and `nextPollMs`. `maxEvents` and `maxAgeMs` limit the page. | You want the simplest client, or the client comes and goes, as with scripts and scheduled jobs. |
+| Webhook | `events/subscribe` / `events/unsubscribe` | The server sends each occurrence as an HTTP `POST` to `delivery.url`. It first checks the URL with a signed verification challenge that the receiver echoes back. Every delivery is signed with HMAC-SHA256 using the `whsec_` secret (Standard Webhooks headers). Renew the subscription before `refreshBefore`. | Nothing can stay connected, as with backends and serverless functions. |
+
+**Cursors and replay.** A cursor is a bookmark in the event log. Poll from a cursor, or open a stream with one, and the server returns everything after it, so a client that was offline can catch up. Servers keep only recent history. When a cursor is older than that history, the response sets `truncated: true`.
+
+**Events plus tools.** Events are notifications. The client never replies to them. It decides what to do and then makes an ordinary `tools/call`. That loop is what lets an agent react: subscribe to `station.status`, wait for `state: "ready"`, then call `dispatch`.
 
 ## How it works
 
@@ -153,9 +208,9 @@ This project doubles as a live **MCP Events test bench**. Instead of waiting aro
 
 | Event channel | What it means | How to trigger it in the UI |
 | --- | --- | --- |
-| **`postoffice.customer`** | A visitor arrives (`arrived`), runs low on patience (`grumbling`), or gives up (`left`). | Click **Ring Bell** or **Mail Shuttle**, or open the `postoffice.customer` pill in **On the wire** for one-click **Arrived**, **Grumbling**, and **Left** triggers. |
-| **`sorting.timer`** | A station finishes sorting (`ready`) or overheats from sitting too long (`jammed`). | Click any active station directly on the counter to fast-forward its timer, or open the `sorting.timer` pill in **On the wire** for one-click **Ready** and **Jammed** triggers. |
-| **`street.happening`** | Something disrupts the shift: `goose`, `rush`, `rain`, `flicker`, `moths`, `fresh_shift`, or `closing`. | Use the **Controls** buttons (**Space Goose**, **Mail Shuttle**, **Meteor Rain**, **Power Flicker**) or open the `street.happening` pill in **On the wire**. |
+| **`customer.status`** | A visitor arrives (`arrived`), runs low on patience (`grumbling`), or gives up (`left`). | Click **Ring Bell** or **Mail Shuttle**, or open the `customer.status` pill in **On the wire** for one-click **Arrived**, **Grumbling**, and **Left** triggers. |
+| **`station.status`** | A station finishes sorting (`ready`) or overheats from sitting too long (`jammed`). | Click any active station directly on the counter to fast-forward its timer, or open the `station.status` pill in **On the wire** for one-click **Ready** and **Jammed** triggers. |
+| **`office.incident`** | Something disrupts the shift: `goose`, `rush`, `rain`, `flicker`, `moths`, `fresh_shift`, or `closing`. | Use the **Controls** buttons (**Space Goose**, **Mail Shuttle**, **Meteor Rain**, **Power Flicker**) or open the `office.incident` pill in **On the wire**. |
 
 Click any pill in **On the wire** to see its meaning, event kinds, example JSON payload, live stream/webhook counts, cursor, and one-click test triggers. Expand **Wire log** to inspect the raw JSON-RPC frames in real time (toggle **Heartbeats** to include keepalives and empty polls).
 
@@ -191,8 +246,8 @@ MCP_SERVER_URL=https://mcp-events-post-office.vercel.app/mcp npm run mcp:host
 
 Every room exposes a scoped MCP endpoint (`/r/<room>/mcp`) as well as the root `/mcp` endpoint for MCP Apps hosts. Copy the ready-made command for your room from the **Connect** card in the sidebar:
 
-- **ChatGPT Work (MCP App + Signed Webhooks):** Connect `https://mcp-events-post-office.vercel.app/mcp`. Ask ChatGPT to call `open_post_office`, subscribe to `postoffice.customer`, `sorting.timer`, and `street.happening` using the exact `event_filter` returned by the tool, and work the counter with `look`, `process`, `dispatch`, `clear`, and `say`.
-- **fast-agent (SEP-3415 Push / Poll):** Connect the room URL `/r/<room>/mcp` with `protocol_mode: modern`, then subscribe to `postoffice.customer`, `sorting.timer`, and `street.happening` via `/events subscribe`. ([fast-agent MCP Events docs](https://fast-agent.ai/mcp/events/))
+- **ChatGPT Work (MCP App + Signed Webhooks):** Connect `https://mcp-events-post-office.vercel.app/mcp`. Ask ChatGPT to call `open_post_office`, subscribe to `customer.status`, `station.status`, and `office.incident` using the exact `event_filter` returned by the tool, and work the counter with `look`, `process`, `dispatch`, `clear`, and `say`.
+- **fast-agent (SEP-3415 Push / Poll):** Connect the room URL `/r/<room>/mcp` with `protocol_mode: modern`, then subscribe to `customer.status`, `station.status`, and `office.incident` via `/events subscribe`. ([fast-agent MCP Events docs](https://fast-agent.ai/mcp/events/))
 - **OpenCode (Push Automations):** Run `opencode mcp add postoffice --url <room-mcp-url>` and create a push automation for each of the three events. ([OpenCode MCP docs](https://opencode.ai/docs/mcp-servers/#setup))
 - **Python stand-in (`clerk.py`):** Zero-dependency script speaking raw MCP `2026-07-28` over HTTP. Download it from `/clerk.py` or run it from this repo:
   ```sh

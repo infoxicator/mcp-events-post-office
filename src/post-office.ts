@@ -1,7 +1,8 @@
 import type { EventTrigger, Happening, OfficeSnapshot, WireEntry } from '../server/office';
 import { icon, postmanMark, type Icon } from './art';
 import { paintScene, sceneMarkup, sceneEffects } from './scene';
-import { mountQuest, questModeMarkup, questPanelMarkup } from './quest';
+import { mountQuest, questModeMarkup, questPanelMarkup, sandboxPanelMarkup } from './quest';
+import { afterResponseScript } from './quest-script';
 import './style.css';
 import './counter-details.css';
 
@@ -34,22 +35,15 @@ const weather: { type: Happening; label: string; icon: Icon }[] = [
   { type: 'rain', label: 'Meteor Rain', icon: 'meteor' },
   { type: 'flicker', label: 'Power Flicker', icon: 'flicker' },
 ];
-const tabs = [
-  { id: 'postman', label: 'Postman' },
-  { id: 'agent', label: 'MCP App' },
-  { id: 'fast-agent', label: 'fast-agent' },
-  { id: 'opencode', label: 'opencode' },
-  { id: 'python', label: 'Python' },
-] as const;
 const metrics = [
   { id: 'dispatched', label: 'Dispatched' },
   { id: 'coins', label: 'Coins' },
   { id: 'leftWaiting', label: 'Left' },
   { id: 'deadLettered', label: 'Airlock' },
 ] as const;
-const eventChannels = ['postoffice.customer', 'sorting.timer', 'street.happening'] as const;
+const eventChannels = ['customer.status', 'station.status', 'office.incident'] as const;
 const eventGuide = {
-  'postoffice.customer': {
+  'customer.status': {
     meaning: 'A customer arrives, grumbles as patience drops, or leaves.',
     kinds: 'arrived · grumbling · left',
     example: { kind: 'arrived', customer_id: 'c1', name: 'Mint', item: 'postcard', patience_s: 150 },
@@ -59,7 +53,7 @@ const eventGuide = {
       ['left', 'Left', 'Make a waiting customer leave'],
     ],
   },
-  'sorting.timer': {
+  'station.status': {
     meaning: 'A station finishes sorting after 8–30 seconds or jams if ready mail sits too long.',
     kinds: 'ready · jammed',
     example: { station: 'press-1', item: 'airmail', state: 'ready' },
@@ -68,7 +62,7 @@ const eventGuide = {
       ['jammed', 'Jammed', 'Jam an active station, or jam a demo press'],
     ],
   },
-  'street.happening': {
+  'office.incident': {
     meaning: 'Space Goose, Mail Shuttle, Meteor Rain, Power Flicker, Space Moths, or a shift change.',
     kinds: 'goose · rush · rain · flicker · moths · closing · fresh_shift',
     example: { kind: 'goose', text: 'HONK! A space goose waddled across the counter.' },
@@ -79,15 +73,14 @@ const eventGuide = {
   },
 };
 const activityLabels: Record<string, string> = {
-  'postoffice.customer': 'Customer', 'sorting.timer': 'Sorting timer', 'left waiting': 'Customer left',
+  'customer.status': 'Customer', 'station.status': 'Sorting timer', 'left waiting': 'Customer left',
   'process()': 'Sorting started', 'dispatch()': 'Dispatched', 'clear()': 'Sent to airlock',
   'say()': 'Clerk spoke', 'events/stream': 'Stream changed', 'look()': 'Clerk on duty',
 };
 type Action = 'stand-in' | 'bell' | 'happening' | 'reset' | 'trigger' | 'quest';
 
-function markup(options: PostOfficeOptions, roomUrl: string, connections: Record<typeof tabs[number]['id'], string>) {
+function markup(options: PostOfficeOptions, roomUrl: string, connections: { postman: string }) {
   const home = escapeHtml(new URL('/', options.origin).href);
-  const clerk = escapeHtml(new URL('/clerk.py', options.origin).href);
   return `<header class="masthead">
     <div class="brand">
       <span class="brand-mark">${postmanMark}</span><span class="wordmark">Postman</span>
@@ -112,13 +105,14 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
     <section class="counter-panel" aria-label="Live service counter">${sceneMarkup()}</section>
 
     <aside class="ledger" aria-label="Office controls and activity">
+      ${sandboxPanelMarkup}
       <section class="side-panel controls-panel" aria-labelledby="controls-title">
         <header class="panel-top"><h2 id="controls-title">Controls</h2>
           <div class="stand-in-line" hidden><span data-counter-hint></span><button class="icon-button" type="button" data-action="stand-in" aria-label="Dismiss stand-in" title="Dismiss stand-in">${icon('stop', 13)}</button></div>
         </header>
         <button type="button" class="button button-primary" data-counter-primary disabled>Launch Stand-in</button>
         <div class="action-buttons">
-          ${weather.map(entry => `<button type="button" class="button" data-action="happening" data-happening="${entry.type}" data-event-accent="street.happening" title="${entry.label} · fires street.happening"${entry.type === 'rain' ? ' aria-pressed="false"' : ''}>${icon(entry.icon)}<span>${entry.label}</span></button>`).join('')}
+          ${weather.map(entry => `<button type="button" class="button" data-action="happening" data-happening="${entry.type}" data-event-accent="office.incident" title="${entry.label} · fires office.incident"${entry.type === 'rain' ? ' aria-pressed="false"' : ''}>${icon(entry.icon)}<span>${entry.label}</span></button>`).join('')}
         </div>
       </section>
 
@@ -141,24 +135,27 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: Record
 
       <section class="side-panel connect-panel" aria-labelledby="connect-title">
         <header class="panel-top"><h2 id="connect-title">Connect</h2></header>
-        <div class="connect-tabs" role="tablist" aria-label="Connect a clerk">
-          ${tabs.map((tab, index) => `<button type="button" id="connect-tab-${tab.id}" role="tab" data-tab="${tab.id}" aria-controls="connect-${tab.id}" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}">${tab.label}</button>`).join('')}
-        </div>
-        ${tabs.map((tab, index) => `<div id="connect-${tab.id}" role="tabpanel" aria-labelledby="connect-tab-${tab.id}"${index === 0 ? '' : ' hidden'}>
-          ${tab.id === 'postman' ? '<p class="connect-caption">One-tab MCP App + Scripts + Events</p>' : ''}
-          <div class="connection-box">
-            <code tabindex="0" title="${escapeHtml(connections[tab.id])}">${escapeHtml(connections[tab.id])}</code>
-            <button class="icon-button" type="button" data-copy="${tab.id}" aria-label="Copy ${tab.label} connection" title="Copy ${tab.label} connection">${icon('copy', 15)}</button>
-            ${tab.id === 'python' ? `<a class="icon-button" data-open-link href="${clerk}" download="clerk.py" aria-label="Download clerk.py" title="Download clerk.py">${icon('download', 16)}</a>` : ''}
-          </div>
-          ${tab.id === 'postman' ? `<details class="connect-fallback">
-            <summary>Room-scoped fallback</summary>
+        <div class="connect-quest">
+        <p>Started from the Space Post Office collection? You’re connected and ready to play.</p>
+        <details class="connect-setup">
+        <summary>Set up the request yourself</summary>
+        <ol aria-label="Set up the game in Postman">
+          <li><b>Create the request.</b> In Postman, click <b>New → MCP</b>, choose <b>HTTP</b>, and paste this URL. Save the request to a collection.
             <div class="connection-box">
-              <code tabindex="0" title="${escapeHtml(roomUrl + '/mcp')}">${escapeHtml(roomUrl + '/mcp')}</code>
-              <button class="icon-button" type="button" data-copy="endpoint" aria-label="Copy room-scoped MCP URL" title="Copy room-scoped MCP URL">${icon('copy', 15)}</button>
+              <code tabindex="0" title="${escapeHtml(connections.postman)}">${escapeHtml(connections.postman)}</code>
+              <button class="icon-button" type="button" data-copy="postman" aria-label="Copy MCP URL" title="Copy MCP URL">${icon('copy', 15)}</button>
             </div>
-          </details>` : ''}
-        </div>`).join('')}
+          </li>
+          <li><b>Add the script.</b> Paste the starter script into <b>Scripts → After response</b>. It saves the room details as collection variables that the missions use.
+            <div class="connect-quest-actions">
+              <button class="button" type="button" data-copy="script">${icon('copy', 13)}Copy After response script</button>
+              <details class="connect-script"><summary>View script</summary><pre tabindex="0">${escapeHtml(afterResponseScript)}</pre></details>
+            </div>
+          </li>
+          <li><b>Start the game.</b> Click <b>Connect</b>. In <b>Message → Tools</b>, open the <b>Start a post office shift</b> tool, leave <code>room</code> empty, and click <b>Run</b>. To come back to the same room later, run it with <code>room</code> = <code>{{office_room}}</code>; leaving it empty starts a new room. The counter opens in <b>Response → Preview</b>, ready for Mission 1.</li>
+        </ol>
+        </details>
+        </div>
       </section>
     </aside>
 
@@ -224,13 +221,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   const roomPath = `/r/${encodeURIComponent(options.room)}`;
   const roomUrl = new URL(roomPath, options.origin).href;
   const endpoint = `${roomUrl}/mcp`;
-  const connections = {
-    postman: new URL('/mcp', options.origin).href,
-    agent: new URL('/mcp', options.origin).href,
-    'fast-agent': endpoint,
-    opencode: `opencode mcp add postoffice --url ${endpoint}`,
-    python: `uv run clerk.py ${endpoint}`,
-  };
+  const connections = { postman: new URL('/mcp', options.origin).href };
   root.classList.toggle('embedded', Boolean(options.embedded));
   root.innerHTML = markup(options, roomUrl, connections);
 
@@ -255,7 +246,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   const displayButton = root.querySelector<HTMLButtonElement>('[data-display]');
   const toast = get('[data-toast]');
   const lifetime = new AbortController();
-  const clientCopies = { room: roomUrl, endpoint, ...connections };
+  const clientCopies = { room: roomUrl, endpoint, script: afterResponseScript, ...connections };
   const feedItems = new Map<number, HTMLLIElement>();
   let snapshot: OfficeSnapshot | undefined;
   let eventCursor = 0;
@@ -291,7 +282,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   }
 
   const quest = mountQuest(root, {
-    room: options.room, endpoint: connections.postman, signal: lifetime.signal,
+    signal: lifetime.signal,
     action: body => act('quest', body), copy, inspect: cursor => { void inspectWire(cursor); },
   });
 
@@ -376,8 +367,8 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       primaryKey = label;
     }
     primary.dataset.primaryAction = primaryAction;
-    primary.title = primaryAction === 'bell' ? 'Seats a customer at a free dock · fires postoffice.customer' : '';
-    if (primaryAction === 'bell') primary.dataset.eventAccent = 'postoffice.customer';
+    primary.title = primaryAction === 'bell' ? 'Seats a customer at a free dock · fires customer.status' : '';
+    if (primaryAction === 'bell') primary.dataset.eventAccent = 'customer.status';
     else delete primary.dataset.eventAccent;
     primary.disabled = !snapshot || busy || (!expired && !snapshot.open && snapshot.standIn);
     const standInSeconds = Math.ceil((snapshot?.standInRemainingMs ?? 0) / 1000);
@@ -595,22 +586,11 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
 
   function advanceStation(station: Element) {
     if (station.getAttribute('aria-disabled') === 'true') return;
-    triggerEvent({ event: 'sorting.timer', kind: station.getAttribute('data-status') === 'ready' ? 'jammed' : 'ready', station: station.id });
-  }
-
-  function selectTab(id: string, focus = false) {
-    for (const tab of tabs) {
-      const button = get<HTMLButtonElement>(`[data-tab="${tab.id}"]`);
-      const selected = id === tab.id;
-      button.setAttribute('aria-selected', String(selected));
-      button.tabIndex = selected ? 0 : -1;
-      get(`#connect-${tab.id}`).hidden = !selected;
-      if (selected && focus) button.focus();
-    }
+    triggerEvent({ event: 'station.status', kind: station.getAttribute('data-status') === 'ready' ? 'jammed' : 'ready', station: station.id });
   }
 
   root.addEventListener('click', event => {
-    const target = (event.target as Element).closest<HTMLElement>('[data-trigger], .station, [data-action], [data-copy], [data-tab], [data-display], [data-open-link], [data-counter-primary], [data-cancel-reset], .scene-bell');
+    const target = (event.target as Element).closest<HTMLElement>('[data-trigger], .station, [data-action], [data-copy], [data-display], [data-open-link], [data-counter-primary], [data-cancel-reset], .scene-bell');
     if (!target) return;
     if (target.hasAttribute('data-cancel-reset')) {
       cancelResetPrompt();
@@ -622,7 +602,6 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
     else if (target.dataset.primaryAction) void act(target.dataset.primaryAction as Action);
     else if (target.dataset.action) void act(target.dataset.action as Action, { type: target.dataset.happening });
     else if (target.classList.contains('scene-bell')) void act('bell');
-    else if (target.dataset.tab) selectTab(target.dataset.tab);
     else if (target.dataset.copy) {
       const kind = target.dataset.copy as keyof typeof clientCopies;
       copy(clientCopies[kind]);
@@ -645,17 +624,6 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
       advanceStation(target);
       return;
     }
-    const index = tabs.findIndex(tab => target.id === `connect-tab-${tab.id}`);
-    if (index < 0) return;
-    const next = {
-      ArrowLeft: (index + tabs.length - 1) % tabs.length,
-      ArrowRight: (index + 1) % tabs.length,
-      Home: 0,
-      End: tabs.length - 1,
-    }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    selectTab(tabs[next].id, true);
   }, { signal: lifetime.signal });
   heartbeat.addEventListener('change', () => paintWire(wireEntries), { signal: lifetime.signal });
   wireToggle.addEventListener('click', () => {

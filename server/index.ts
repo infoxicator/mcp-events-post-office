@@ -27,17 +27,18 @@ const legacyEventMethods = new Set(['events/list', 'events/subscribe', 'events/u
 const eventMethods = new Set([...legacyEventMethods, 'events/poll', 'events/stream']);
 const happeningInput = z.enum(['goose', 'rush', 'rain', 'flicker', 'knock']);
 const triggerInput = z.discriminatedUnion('event', [
-  z.strictObject({ event: z.literal('postoffice.customer'), kind: z.enum(['arrived', 'grumbling', 'left']) }),
-  z.strictObject({ event: z.literal('sorting.timer'), kind: z.enum(['ready', 'jammed']), station: z.enum(['scale', 'press-1', 'press-2', 'chute']).optional() }),
-  z.strictObject({ event: z.literal('street.happening'), kind: z.enum(['goose', 'rush', 'rain', 'flicker', 'moths']) }),
+  z.strictObject({ event: z.literal('customer.status'), kind: z.enum(['arrived', 'grumbling', 'left']) }),
+  z.strictObject({ event: z.literal('station.status'), kind: z.enum(['ready', 'jammed']), station: z.enum(['scale', 'press-1', 'press-2', 'chute']).optional() }),
+  z.strictObject({ event: z.literal('office.incident'), kind: z.enum(['goose', 'rush', 'rain', 'flicker', 'moths']) }),
 ]);
 const questInput = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('mode'), mode: z.enum(['quest', 'sandbox']) }),
   z.strictObject({ action: z.literal('select'), mission: z.enum(['m1', 'm2', 'm3', 'm4', 'm5', 'm6']) }),
-  z.strictObject({ action: z.literal('drill'), drill: z.enum(['summon-cooper', 'goose-checkpoint', 'jam-drill', 'webhook-ping']) }),
+  z.strictObject({ action: z.literal('drill'), drill: z.enum(['summon-cooper', 'goose-checkpoint', 'jam-drill', 'webhook-ping', 'webhook-offline']) }),
   z.strictObject({ action: z.literal('skip-bonus') }),
   z.strictObject({ action: z.literal('dismiss-feedback'), id: z.number().int().positive() }),
   z.strictObject({ action: z.literal('reset') }),
+  z.strictObject({ action: z.literal('dev-skip') }),
 ]) satisfies z.ZodType<QuestAction>;
 const mediaTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -59,6 +60,8 @@ interface OfficeOptions {
   now?: () => number;
   clerkShiftMs?: number;
   allowLocalWebhooks?: boolean;
+  /** How long Mission 6's "Fire in 10 seconds" waits; tests shorten it. */
+  offlineDelayMs?: number;
 }
 interface Rpc {
   jsonrpc?: string;
@@ -161,6 +164,9 @@ export async function startOffice(options: OfficeOptions = {}) {
       }
       else room?.removeClerk(id);
     },
+    exchange(slug, exchange) {
+      rooms.get(slug)?.room.quest?.onWebhookExchange(exchange);
+    },
     delivery(slug, name, phase, event, subscriptionId) {
       const room = rooms.get(slug)?.room;
       if (!room) return;
@@ -174,6 +180,16 @@ export async function startOffice(options: OfficeOptions = {}) {
       }
     },
   });
+  const offlineTimers = new Set<NodeJS.Timeout>();
+  // Fire Test Event: one office.incident, plus an event for any other webhook subscription in the room.
+  const fireTestEvent = (room: Room) => {
+    room.happening('flicker');
+    if (webhooks.count(room.slug, 'customer.status')) room.summonCooper();
+    if (webhooks.count(room.slug, 'station.status')) {
+      const error = room.trigger({ event: 'station.status', kind: 'ready' });
+      if (error) room.startJamDrill();
+    }
+  };
   let vite: Awaited<ReturnType<typeof import('vite')['createServer']>> | undefined;
   let bundled: Promise<string> | undefined;
   const html = options.html ?? (options.production
@@ -200,6 +216,7 @@ export async function startOffice(options: OfficeOptions = {}) {
       events = new RoomEvents(room, now);
       const eventChannel = events;
       const quest = room.quest = new QuestTracker();
+      quest.dev = !options.production;
       rooms.set(room.slug, eventChannel);
       room.subscribe(event => {
         if (event.deliveryCursor === undefined) return;
@@ -207,7 +224,7 @@ export async function startOffice(options: OfficeOptions = {}) {
         const evidence = () => room.wire({
           direction: 'in', method: 'quest occurrence', summary: `${event.name} · ${event.data.kind}`, payload: occurrence,
         });
-        if (event.name === 'street.happening' && event.data.kind !== 'closing' && event.data.kind !== 'fresh_shift' &&
+        if (event.name === 'office.incident' && event.data.kind !== 'closing' && event.data.kind !== 'fresh_shift' &&
             quest.wantsCheckpoint() && room.streamCount(event.name) === 0) {
           quest.captureCheckpoint(`${room.instance}:${event.deliveryCursor - 1}`, event.id, evidence());
         }
@@ -376,6 +393,7 @@ export async function startOffice(options: OfficeOptions = {}) {
           }
           let result: object = envelope;
           let webhookId: string | undefined;
+          let removedId: string | undefined;
           if (method === 'events/poll') {
             const poll = pollInput.parse(input);
             const page = events.poll(name, poll);
@@ -402,10 +420,11 @@ export async function startOffice(options: OfficeOptions = {}) {
             webhookId = registered.id;
             result = { ...envelope, ...registered };
           } else {
-            webhooks.unsubscribe(room.slug, name, unsubscribeInput.parse(input).delivery.url);
+            removedId = webhooks.unsubscribe(room.slug, name, unsubscribeInput.parse(input).delivery.url);
           }
           const wire = room.wire({ direction: 'out', method: method + ' result', summary: name, payload: result });
           if (webhookId && !standIn) room.quest?.onWebhookSubscribed(webhookId, wire);
+          if (removedId && !standIn) room.quest?.onWebhookUnsubscribed(removedId);
           json(res, { jsonrpc: '2.0', id: rpc.id, result });
         } catch (error) {
           if (!(error instanceof EventError)) throw error;
@@ -420,6 +439,8 @@ export async function startOffice(options: OfficeOptions = {}) {
               payload: { isError: true, code: error.code, text: error.message },
             });
             if (filterError && !standIn) room.quest?.onEventError(wire);
+            else if (!standIn && method === 'events/unsubscribe' && error.code === -32023) room.quest?.onUnsubscribeMissing(wire);
+            else if (!standIn && method === 'events/subscribe' && error.code === -32027) room.quest?.onChallengeFailed(wire);
           }
           rpcError(res, rpc.id, error);
         }
@@ -472,6 +493,10 @@ export async function startOffice(options: OfficeOptions = {}) {
           case 'skip-bonus':
             if (!quest.skipBonus()) throw new HttpError(409, 'Complete Missions 1–5 before skipping the bonus.');
             break;
+          case 'dev-skip':
+            if (!quest.dev) throw new HttpError(403, 'Skipping missions only works on a dev server.');
+            quest.devSkip();
+            break;
           case 'reset':
             quest.reset();
             break;
@@ -486,9 +511,9 @@ export async function startOffice(options: OfficeOptions = {}) {
                 break;
               case 'goose-checkpoint': {
                 room.tick();
-                const cursor = `${room.instance}:${room.deliveryCursor('street.happening')}`;
+                const cursor = `${room.instance}:${room.deliveryCursor('office.incident')}`;
                 room.happening('goose');
-                const event = room.deliveryHistory('street.happening').findLast(entry => entry.data.kind === 'goose')!;
+                const event = room.deliveryHistory('office.incident').findLast(entry => entry.data.kind === 'goose')!;
                 const wire = room.wire({
                   direction: 'in', method: 'quest drill', summary: 'Space Goose checkpoint',
                   payload: { cursor, occurrence: attach(room).occurrence(event) },
@@ -500,13 +525,29 @@ export async function startOffice(options: OfficeOptions = {}) {
                 room.startJamDrill();
                 break;
               case 'webhook-ping':
-                room.happening('flicker');
-                if (webhooks.count(room.slug, 'postoffice.customer')) room.summonCooper();
-                if (webhooks.count(room.slug, 'sorting.timer')) {
-                  const error = room.trigger({ event: 'sorting.timer', kind: 'ready' });
-                  if (error) room.startJamDrill();
-                }
+                fireTestEvent(room);
                 break;
+              case 'webhook-offline': {
+                // Fire later, so the player can disconnect first and see the webhook still deliver.
+                const delayMs = options.offlineDelayMs ?? 10_000;
+                if (!quest.armOffline(Date.now() + delayMs)) break;
+                const timer = setTimeout(() => {
+                  offlineTimers.delete(timer);
+                  if (!rooms.has(room.slug)) return;
+                  const quietMs = Math.round(delayMs * 0.6);
+                  const connected = room.streams > 0 || Date.now() - room.lastClientRequestAt < quietMs;
+                  const subscribed = webhooks.count(room.slug, 'office.incident') > 0;
+                  const wire = room.wire({
+                    direction: 'in', method: 'quest drill', summary: 'Delayed webhook test',
+                    payload: { connected, subscribed, openStreams: room.streams },
+                  });
+                  quest.offlineFired(connected, subscribed, wire);
+                  fireTestEvent(room);
+                }, delayMs);
+                timer.unref();
+                offlineTimers.add(timer);
+                break;
+              }
             }
             break;
           }
@@ -645,6 +686,7 @@ export async function startOffice(options: OfficeOptions = {}) {
     for (const clerk of standIns.values()) clerk.abort.abort();
     for (const events of rooms.values()) events.close();
     webhooks.close();
+    for (const timer of offlineTimers) clearTimeout(timer);
     const stopped = new Promise<void>((done, reject) => http.close(error => error ? reject(error) : done()));
     http.closeIdleConnections();
     await Promise.all([stopped, vite?.close(), ...[...standIns.values()].map(clerk => clerk.done)]);

@@ -2,15 +2,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { QuestSnapshot, QuestTracker } from './quest';
 
-export const EVENT_NAMES = ['postoffice.customer', 'sorting.timer', 'street.happening'] as const;
+export const EVENT_NAMES = ['customer.status', 'station.status', 'office.incident'] as const;
 export type OfficeEventName = (typeof EVENT_NAMES)[number];
 export type StationKind = 'scale' | 'press' | 'chute';
 export type StationStatus = 'idle' | 'processing' | 'ready' | 'jammed';
 export type Happening = 'goose' | 'rush' | 'rain' | 'flicker' | 'knock';
 export type EventTrigger =
-  | { event: 'postoffice.customer'; kind: 'arrived' | 'grumbling' | 'left' }
-  | { event: 'sorting.timer'; kind: 'ready' | 'jammed'; station?: string }
-  | { event: 'street.happening'; kind: Exclude<Happening, 'knock'> | 'moths' };
+  | { event: 'customer.status'; kind: 'arrived' | 'grumbling' | 'left' }
+  | { event: 'station.status'; kind: 'ready' | 'jammed'; station?: string }
+  | { event: 'office.incident'; kind: Exclude<Happening, 'knock'> | 'moths' };
 
 export interface MailItem {
   id: string;
@@ -274,7 +274,10 @@ export class Room {
     this.tick();
     return { events: clone(this.#events.filter(e => e.cursor > Number(cursor || 0))), cursor: this.#eventCursor };
   }
+  /** Wall-clock time of the last request an MCP client sent to this room, used to tell whether a client is still connected. */
+  lastClientRequestAt = 0;
   wire(entry: Omit<WireEntry, 'cursor' | 'time'> & Partial<Pick<WireEntry, 'time'>>): WireEntry {
+    if (entry.direction === 'in' && /^(tools\/call|events\/(list|poll|stream|subscribe|unsubscribe))$/.test(String(entry.method))) this.lastClientRequestAt = Date.now();
     const record = { quiet: false, ...clone(entry), cursor: ++this.#wireCursor, time: entry.time ?? this.#time() } as WireEntry;
     this.#wireLog.unshift(record);
     this.#wireLog.length = Math.min(this.#wireLog.length, maxHistory);
@@ -370,7 +373,7 @@ export class Room {
   }
   #closeForNight(reason: NonNullable<OfficeSnapshot['night']>): void {
     this.#night = reason;
-    this.#emit('street.happening', {
+    this.#emit('office.incident', {
       kind: 'closing',
       detail: reason === 'late' ? 'The postal shift is over. The counter is closed.' : 'The counter closed after going unwatched.',
     });
@@ -396,8 +399,8 @@ export class Room {
       ...profile,
     };
     this.#customers.push(customer);
-    this.#activityLine('customer', `${customer.id} docked with ${item.name}.`, 'postoffice.customer', `Arrived · ${profile.name}`);
-    this.#emit('postoffice.customer', {
+    this.#activityLine('customer', `${customer.id} docked with ${item.name}.`, 'customer.status', `Arrived · ${profile.name}`);
+    this.#emit('customer.status', {
       kind: 'arrived', customer: publicCustomer(customer), customer_id: customer.id,
       name: customer.name, item: item.id, patience_s: customer.patienceSeconds, about: CUSTOMER_ABOUT[customer.name],
     }, time);
@@ -509,8 +512,8 @@ export class Room {
     this.#processingDeadlines.delete(station.id);
     const text = status === 'ready' ? 'is ready' : 'jammed';
     const label = status === 'ready' ? 'Ready' : 'Jammed';
-    this.#activityLine('timer', `${item.name} ${text} at ${station.id}!`, 'sorting.timer', `${label} · ${STATION_NAMES[station.id]}`);
-    this.#emit('sorting.timer', { kind: status, station: station.id, item: item.id, customer_id: station.customerId });
+    this.#activityLine('timer', `${item.name} ${text} at ${station.id}!`, 'station.status', `${label} · ${STATION_NAMES[station.id]}`);
+    this.#emit('station.status', { kind: status, station: station.id, item: item.id, customer_id: station.customerId });
   }
   #advanceCustomers(): void {
     const now = this.#lastTick;
@@ -521,13 +524,13 @@ export class Room {
         this.#removeCustomer(customer);
         this.#score.leftWaiting++;
         this.#activityLine('customer', `${customer.id} left with a grumbly hmph.`, 'left waiting');
-        this.#emit('postoffice.customer', { kind: 'left', ...eventData, customer: publicCustomer(customer) });
+        this.#emit('customer.status', { kind: 'left', ...eventData, customer: publicCustomer(customer) });
         continue;
       }
       if (customer.patienceSeconds <= grumblePatience && !customer.grumbled) {
         customer.grumbled = true;
-        this.#activityLine('customer', `${customer.id} is getting impatient.`, 'postoffice.customer', 'Low patience');
-        this.#emit('postoffice.customer', { kind: 'grumbling', ...eventData, patience_s: customer.patienceSeconds });
+        this.#activityLine('customer', `${customer.id} is getting impatient.`, 'customer.status', 'Low patience');
+        this.#emit('customer.status', { kind: 'grumbling', ...eventData, patience_s: customer.patienceSeconds });
       }
       customer.mood = now < customer.cheeredUntil ? 'happy' : customer.grumbled ? 'grumbling' : 'waiting';
     }
@@ -581,7 +584,7 @@ export class Room {
     this.#processingDeadlines.set(station.id, this.#lastTick + item.process_s * 1000);
     station.remainingSeconds = item.process_s; station.jamRemainingSeconds = null;
     this.#activityLine('clerk', `${item.name} went onto ${station.id}.`, 'process()', `Sorting · ${STATION_NAMES[station.id]}`);
-    this.#emit('sorting.timer', { kind: 'processing', station: station.id, item: item.id }, this.#lastTick, false);
+    this.#emit('station.status', { kind: 'processing', station: station.id, item: item.id }, this.#lastTick, false);
   }
   dispatch(customerId: string): {customer: Customer; item: string; station: string; tip: number; score: Score} {
     this.markClerk();
@@ -596,7 +599,7 @@ export class Room {
     this.#score.dispatched++; this.#score.coins += tip;
     this.#clearStation(station);
     this.#activityLine('clerk', `${customer.id}'s ${customer.itemName} dispatched! +${tip} star coins.`, 'dispatch()', `Dispatched · ${customer.name ?? customer.id}`);
-    this.#emit('postoffice.customer', { kind: 'dispatched', customer: publicCustomer(customer), customer_id: customerId, item: customer.item, station: stationId, tip }, this.#lastTick, false);
+    this.#emit('customer.status', { kind: 'dispatched', customer: publicCustomer(customer), customer_id: customerId, item: customer.item, station: stationId, tip }, this.#lastTick, false);
     return { customer: publicCustomer(customer), item: customer.item, station: stationId, tip, score: clone(this.#score) };
   }
   #clearStation(station: Station): void {
@@ -613,7 +616,7 @@ export class Room {
     this.#score.deadLettered++;
     this.#clearStation(station);
     this.#activityLine('clerk', `${item} went into the dead-letter airlock.`, 'clear()');
-    this.#emit('sorting.timer', { kind: 'cleared', station: stationId, item }, this.#lastTick, false);
+    this.#emit('station.status', { kind: 'cleared', station: stationId, item }, this.#lastTick, false);
     if (this.#score.deadLettered === 3) {
       this.#releaseMoths();
     }
@@ -623,8 +626,8 @@ export class Room {
     if (!this.#moths) for (const customer of this.#customers) this.#adjustPatience(customer, -15_000);
     this.#moths = true;
     const detail = 'Space moths fluttered out of the dead-letter airlock.';
-    this.#activityLine('street', detail, 'street.happening', 'Space Moths');
-    this.#emit('street.happening', { kind: 'moths', detail });
+    this.#activityLine('street', detail, 'office.incident', 'Space Moths');
+    this.#emit('office.incident', { kind: 'moths', detail });
     this.#advanceCustomers();
   }
   #adjustPatience(customer: WaitingCustomer, changeMs: number): void {
@@ -650,12 +653,12 @@ export class Room {
     const line = { text: message, customerId: customerId ?? null, time: this.#lastTick };
     this.#heard.unshift(line); this.#heard.length = Math.min(this.#heard.length, 30);
     this.#activityLine('clerk', `“${message}”`, 'say()');
-    this.#emit('postoffice.customer', { kind: 'said' }, this.#lastTick, false);
+    this.#emit('customer.status', { kind: 'said' }, this.#lastTick, false);
     return { ...clone(line), soothed };
   }
   trigger(input: EventTrigger): string | undefined {
     this.tick();
-    if (input.event === 'postoffice.customer') {
+    if (input.event === 'customer.status') {
       if (input.kind === 'arrived') {
         if (this.#customers.length >= customerSpots) return 'All four counter spots are occupied.';
         this.#addCustomer();
@@ -673,7 +676,7 @@ export class Room {
       }
       return;
     }
-    if (input.event === 'street.happening') {
+    if (input.event === 'office.incident') {
       if (input.kind === 'moths') this.#releaseMoths();
       else this.happening(input.kind, true);
       return;
@@ -747,8 +750,8 @@ export class Room {
       goose: 'Space Goose', rush: 'Mail Shuttle', rain: this.rain ? 'Meteor Rain' : 'Meteors cleared',
       flicker: 'Power Flicker', knock: this.open ? 'Bell rang' : 'Knock knock',
     };
-    this.#activityLine('street', detail, 'street.happening', labels[kind]);
-    this.#emit('street.happening', { kind, detail, ...data }, this.#lastTick, kind !== 'knock');
+    this.#activityLine('street', detail, 'office.incident', labels[kind]);
+    this.#emit('office.incident', { kind, detail, ...data }, this.#lastTick, kind !== 'knock');
     return { kind, detail, state: this.snapshot() };
   }
   reset(): OfficeSnapshot {
@@ -763,8 +766,8 @@ export class Room {
     this.#rainUntil = -Infinity; this.flickerUntil = -Infinity;
     this.#moths = false;
     this.#resetStations();
-    this.#activityLine('street', 'A fresh postal shift began.', 'street.happening', 'Shift reset');
-    this.#emit('street.happening', { kind: 'fresh_shift', detail: 'A fresh postal shift began. The counter is cleared.' });
+    this.#activityLine('street', 'A fresh postal shift began.', 'office.incident', 'Shift reset');
+    this.#emit('office.incident', { kind: 'fresh_shift', detail: 'A fresh postal shift began. The counter is cleared.' });
     return this.snapshot();
   }
 }

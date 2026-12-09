@@ -35,18 +35,18 @@ describe('clerk presence and arrivals', () => {
     expect(room.happening('knock').state.customers).toHaveLength(2);
     expect(advance(85_000)).toMatchObject({ open: false, night: null, clerks: 0, customers: [] });
     expect(room.snapshot().activity).toContainEqual(expect.objectContaining({ text: expect.stringContaining('CLOSED'), time: 100_000 }));
-    expect(room.deliveryHistory('street.happening')).toEqual([]);
+    expect(room.deliveryHistory('office.incident')).toEqual([]);
   });
 
   it('counts streams and distinct clerks and keeps the idle lease after the final disconnect', () => {
     const { room, advance } = shift();
-    const customer = room.streamOpened('postoffice.customer', 'stanley');
-    const timer = room.streamOpened('sorting.timer', 'stanley');
-    const street = room.streamOpened('street.happening', 'beatrice');
+    const customer = room.streamOpened('customer.status', 'stanley');
+    const timer = room.streamOpened('station.status', 'stanley');
+    const street = room.streamOpened('office.incident', 'beatrice');
     const relief = room.addClerk('relief');
 
     expect(advance(31_000)).toMatchObject({ open: true, clerks: 3, streams: 3 });
-    expect(room.streamCount('postoffice.customer')).toBe(1);
+    expect(room.streamCount('customer.status')).toBe(1);
     expect(room.look()).toMatchObject({ clerks: 3 });
     room.streamClosed(customer);
     room.streamClosed(timer);
@@ -62,7 +62,7 @@ describe('clerk presence and arrivals', () => {
     room.addClerk();
     expect(advance(9_999)).toMatchObject({ open: true, remainingMs: 1 });
     expect(advance(1)).toMatchObject({ open: false, night: 'late', remainingMs: 0 });
-    expect(room.deliveryHistory('street.happening')).toMatchObject([
+    expect(room.deliveryHistory('office.incident')).toMatchObject([
       { time: 10_000, data: { kind: 'closing', detail: 'The postal shift is over. The counter is closed.' } },
     ]);
   });
@@ -75,7 +75,7 @@ describe('clerk presence and arrivals', () => {
     });
     expect(room.snapshot().stations.every(station => station.status === 'idle')).toBe(true);
     expect(room.look()).toMatchObject({ open: false, night: 'unwatched' });
-    expect(room.deliveryHistory('street.happening').filter(event => event.data.kind === 'closing')).toMatchObject([
+    expect(room.deliveryHistory('office.incident').filter(event => event.data.kind === 'closing')).toMatchObject([
       { time: 1_800_000, data: { detail: 'The counter closed after going unwatched.' } },
     ]);
     expect(room.watch()).toMatchObject({ open: true, night: null, customers: [] });
@@ -103,7 +103,7 @@ describe('clerk presence and arrivals', () => {
     room.arrive('postcard');
     expect(() => room.arrive()).toThrow('All four counter spots');
     expect(room.eventsSince().events[0]).toMatchObject({
-      name: 'postoffice.customer', data: { kind: 'arrived', customer: first },
+      name: 'customer.status', data: { kind: 'arrived', customer: first },
     });
 
     for (let i = 0; i < 440; i++) advance(250);
@@ -140,7 +140,7 @@ describe('mail and stations', () => {
     advance(1);
     expect(station(started.id)).toMatchObject({ status: 'ready', readyAt: processSeconds * 1000, jamRemainingSeconds: jamSeconds });
     expect(room.eventsSince().events).toContainEqual(expect.objectContaining({
-      name: 'sorting.timer', time: processSeconds * 1000,
+      name: 'station.status', time: processSeconds * 1000,
       data: { kind: 'ready', station: started.id, item: id, customer_id: customer.id },
     }));
 
@@ -156,7 +156,7 @@ describe('mail and stations', () => {
     advance(1);
     expect(station(started.id)).toMatchObject({ status: 'jammed', jamRemainingSeconds: 0 });
     expect(room.eventsSince().events).toContainEqual(expect.objectContaining({
-      name: 'sorting.timer', time: (processSeconds + jamSeconds) * 1000,
+      name: 'station.status', time: (processSeconds + jamSeconds) * 1000,
       data: { kind: 'jammed', station: started.id, item: id, customer_id: customer.id },
     }));
     expect(() => room.dispatch(customer.id)).toThrow('No ready');
@@ -209,7 +209,7 @@ describe('mail and stations', () => {
     }
     expect(room.snapshot()).toMatchObject({ pile: 3, moths: true });
     expect(room.eventsSince().events).toContainEqual(expect.objectContaining({
-      name: 'street.happening', data: { kind: 'moths', detail: expect.stringContaining('Space moths') },
+      name: 'office.incident', data: { kind: 'moths', detail: expect.stringContaining('Space moths') },
     }));
     expect(() => room.clear('scale')).toThrow('already clear');
   });
@@ -241,10 +241,10 @@ describe('counter conversation and street happenings', () => {
     expect(station('scale').status).toBe('idle');
     expect(room.snapshot().customers).toContainEqual(expect.objectContaining({ id: customer.id }));
     expect(room.eventsSince().events.at(-1)).toMatchObject({
-      name: 'street.happening', data: { kind: 'goose', station: 'scale', item: 'postcard', customer_id: customer.id },
+      name: 'office.incident', data: { kind: 'goose', station: 'scale', item: 'postcard', customer_id: customer.id },
     });
     expect(room.happening('goose')).toMatchObject({ detail: expect.stringContaining('waddled across') });
-    expect(room.deliveryHistory('street.happening').map(event => event.data.kind)).toEqual(['goose', 'goose']);
+    expect(room.deliveryHistory('office.incident').map(event => event.data.kind)).toEqual(['goose', 'goose']);
   });
 
   it('runs the mail van up to capacity and toggles rain', () => {
@@ -294,7 +294,7 @@ describe('counter conversation and street happenings', () => {
 describe('on-demand event triggers', () => {
   it('uses the normal customer transitions and updates patience and the score', () => {
     const { room } = shift();
-    const event = 'postoffice.customer';
+    const event = 'customer.status';
     expect(room.trigger({ event, kind: 'left' })).toBe('Seat a customer first.');
     room.trigger({ event, kind: 'arrived' });
     const [customer] = room.snapshot().customers;
@@ -309,7 +309,7 @@ describe('on-demand event triggers', () => {
 
   it('finishes and jams the selected station and starts demo work on an idle counter', () => {
     const { room, station, advance } = shift();
-    const event = 'sorting.timer';
+    const event = 'station.status';
     expect(room.trigger({ event, kind: 'ready', station: 'scale' })).toBe('The station timer has already moved on.');
     room.process('express_tube');
     room.trigger({ event, kind: 'ready', station: 'chute' });
@@ -331,7 +331,7 @@ describe('on-demand event triggers', () => {
 
   it('makes demo rain and moths visible and resets them with the shift', () => {
     const { room } = shift();
-    const event = 'street.happening';
+    const event = 'office.incident';
     room.trigger({ event, kind: 'rain' });
     room.trigger({ event, kind: 'rain' });
     room.trigger({ event, kind: 'moths' });
@@ -382,10 +382,10 @@ describe('room history', () => {
     expect(room.snapshot().wireLog.map(entry => entry.cursor)).toEqual([2, 1]);
 
     room.arrive();
-    room.recordDelivery('postoffice.customer', 'pushed', 1);
-    room.recordDelivery('postoffice.customer', 'polled', 2);
-    expect(room.deliveryStats('postoffice.customer')).toEqual({ pushed: 1, polled: 2, cursor: `${room.instance}:1` });
-    expect(room.deliveryStats('sorting.timer')).toEqual({ pushed: 0, polled: 0, cursor: `${room.instance}:0` });
+    room.recordDelivery('customer.status', 'pushed', 1);
+    room.recordDelivery('customer.status', 'polled', 2);
+    expect(room.deliveryStats('customer.status')).toEqual({ pushed: 1, polled: 2, cursor: `${room.instance}:1` });
+    expect(room.deliveryStats('station.status')).toEqual({ pushed: 0, polled: 0, cursor: `${room.instance}:0` });
   });
 
   it('resets the shift while keeping connected clerks and event cursors live', () => {

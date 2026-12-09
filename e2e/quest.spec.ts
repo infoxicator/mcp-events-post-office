@@ -39,16 +39,26 @@ test('MCP Workbench Quest opens standalone, copies setup, switches modes, and su
   await captureClipboard(page);
   await page.goto(appUrl + '/r/' + room);
   await expect(page.getByRole('heading', { name: 'Workbench Quest' })).toBeVisible();
-  await expect(page.getByRole('tab', { name: 'Postman' })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('tabpanel', { name: 'Postman' })).toContainText(appUrl + '/mcp');
-  await page.getByText('Room-scoped fallback', { exact: true }).click();
-  await page.getByRole('button', { name: 'Copy room-scoped MCP URL' }).click();
-  await expect(page.locator('html')).toHaveAttribute('data-quest-clipboard', endpoint);
-
-  await page.getByText('Starter script for After response', { exact: true }).click();
-  await expect(page.locator('.quest-script pre')).toContainText('pm.collectionVariables');
+  await expect(page.getByText('Started from the Space Post Office collection?')).toBeVisible();
+  const setup = page.getByRole('list', { name: 'Set up the game in Postman' });
+  await expect(setup).toBeHidden();
+  await page.getByText('Set up the request yourself', { exact: true }).click();
+  await expect(setup).toContainText(appUrl + '/mcp');
+  await setup.getByText('View script', { exact: true }).click();
+  await expect(setup.locator('pre')).toContainText('pm.collectionVariables');
   await page.getByRole('button', { name: 'Copy After response script' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-quest-clipboard', /office_jammed_station/);
+
+  // The sticky quest panel must never slide over the cards below the counter.
+  await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
+  const wireLog = page.locator('[data-wire-toggle]');
+  await wireLog.click();
+  await expect(wireLog).toHaveAttribute('aria-expanded', 'true');
+  await wireLog.click();
+  const box = async (selector: string) => (await page.locator(selector).boundingBox())!;
+  for (const card of ['.connect-panel', '.wire-panel']) {
+    expect((await box(card)).x + (await box(card)).width).toBeLessThanOrEqual((await box('.quest-panel')).x);
+  }
 
   await page.getByRole('button', { name: 'Collapse quest' }).click();
   await expect(page.getByRole('heading', { name: 'Launch & Pin the App' })).toBeHidden();
@@ -57,7 +67,15 @@ test('MCP Workbench Quest opens standalone, copies setup, switches modes, and su
   await page.getByRole('button', { name: 'Sandbox', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Workbench Quest' })).toBeHidden();
   await expect(page.getByRole('heading', { name: 'Controls' })).toBeVisible();
-  await page.getByRole('button', { name: 'Quest', exact: true }).click();
+  // Sandbox explains itself and drops the Connect card, which only holds the Quest's Postman setup.
+  await expect(page.getByRole('heading', { name: 'Connect' })).toBeHidden();
+  const sandbox = page.getByRole('region', { name: 'Sandbox' });
+  await expect(sandbox).toContainText('no missions, checks, or hints');
+  await page.getByRole('button', { name: 'Copy MCP endpoint' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-quest-clipboard', endpoint);
+  await sandbox.getByRole('button', { name: 'Back to Quest' }).click();
+  await expect(page.getByRole('heading', { name: 'Connect' })).toBeVisible();
+  await expect(sandbox).toBeHidden();
   await reply(endpoint, 'events/list');
   await reply(endpoint, 'tools/call', { name: 'look', arguments: {} });
   await expect(page.getByText('Mission complete · App Pilot', { exact: true })).toBeVisible();
@@ -80,7 +98,8 @@ test('MCP Workbench Quest follows push, poll, and recovery in a narrow inline sa
   await expect(app.getByRole('heading', { name: 'Launch & Pin the App' })).toBeVisible();
   expect(await root.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await expect(app.getByRole('region', { name: 'Live service counter' })).toBeVisible();
-  await app.getByRole('button', { name: 'Copy /mcp URL' }).click();
+  await app.getByText('Set up the request yourself', { exact: true }).click();
+  await app.getByRole('button', { name: 'Copy MCP URL' }).click();
   await expect(app.locator('html')).toHaveAttribute('data-quest-clipboard', endpoint);
 
   const tool = (name: string, args: object = {}) => reply(endpoint, 'tools/call', { name, arguments: { room, ...args } });
@@ -102,7 +121,8 @@ test('MCP Workbench Quest follows push, poll, and recovery in a narrow inline sa
   try {
     await tool('look');
     await next('App Pilot');
-    const failed = await reply(endpoint, 'events/poll', { name: 'postoffice.customer' });
+    // Send the room without its key, so the hint is routed to this test's room even when other tests run in parallel.
+    const failed = await reply(endpoint, 'events/poll', { name: 'customer.status', arguments: { room } });
     expect(failed.error.code).toBe(-32024);
     await expect(app.getByText('Guard Feedback · Check the room filter')).toBeVisible();
     await app.getByRole('button', { name: 'Inspect in Wire log' }).click();
@@ -110,20 +130,23 @@ test('MCP Workbench Quest follows push, poll, and recovery in a narrow inline sa
     await app.getByRole('button', { name: 'Dismiss Guard Feedback' }).click();
     await expect(app.getByText('Guard Feedback · Check the room filter')).toBeHidden();
 
-    await push('postoffice.customer');
-    await app.getByRole('button', { name: 'Copy Filter Vars' }).click();
-    await expect(app.locator('html')).toHaveAttribute('data-quest-clipboard', /office_subscription_key/);
+    await push('customer.status');
     await app.getByRole('button', { name: 'Summon Cooper' }).click();
     await next('Signal Listener');
 
-    await push('sorting.timer');
+    await app.getByText('Prefer pasting JSON?', { exact: true }).click();
+    await app.getByRole('button', { name: 'Copy Start sorting an order JSON' }).click();
+    await expect(app.locator('html')).toHaveAttribute('data-quest-clipboard', /"method": "tools\/call"[\s\S]*"name": "process"[\s\S]*office_item/);
+    const firstPoll = await reply(endpoint, 'events/poll', { name: 'station.status', arguments: filter });
     const look = (await tool('look')).result.structuredContent;
     const cooper = look.customers.find((customer: { name: string }) => customer.name === 'Cooper');
     await tool('process', { item: cooper.item });
     const trigger = await request.post(appUrl + '/r/' + room + '/trigger', {
-      data: { event: 'sorting.timer', kind: 'ready', station: 'scale' },
+      data: { event: 'station.status', kind: 'ready', station: 'scale' },
     });
     expect(trigger.ok()).toBe(true);
+    const readyPoll = await reply(endpoint, 'events/poll', { name: 'station.status', arguments: filter, cursor: firstPoll.result.cursor });
+    expect(readyPoll.result.events.map((event: { data: { state: string } }) => event.data.state)).toContain('ready');
     await tool('dispatch', { customer_id: cooper.id });
     await next('Counter Clerk');
 
@@ -135,7 +158,7 @@ test('MCP Workbench Quest follows push, poll, and recovery in a narrow inline sa
     const cursor = await app.locator('[aria-label="Checkpoint cursor"]').textContent();
     expect(cursor).toMatch(/^[0-9a-f]+:\d+$/);
     await expect(app.locator('html')).toHaveAttribute('data-quest-clipboard', cursor!);
-    const replay = await reply(endpoint, 'events/poll', { name: 'street.happening', arguments: filter, cursor });
+    const replay = await reply(endpoint, 'events/poll', { name: 'office.incident', arguments: filter, cursor });
     expect(replay.result.events[0].data.kind).toBe('goose');
     await next('Cursor Navigator');
 

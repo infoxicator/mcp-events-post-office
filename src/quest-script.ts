@@ -51,4 +51,16 @@ if (pm.request.method === "tools/call" &&
             save("office_jammed_station", jammed && jammed.id);
         }
     }
+}
+
+// Remember whose order went onto which station, so Hand over and Clear use the right IDs.
+if (pm.request.method === "tools/call" && name === "process") {
+    const station = result && !result.isError && result.structuredContent;
+    pm.test("process put the order on a station", () => {
+        pm.expect(Boolean(station && station.id)).to.equal(true);
+    });
+    if (station && station.id) {
+        save("office_order_station", station.id);
+        save("office_order_customer_id", station.customerId);
+    }
 }`;

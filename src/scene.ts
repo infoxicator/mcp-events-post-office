@@ -453,8 +453,8 @@ export function paintScene(
     group.querySelector('.station-mail')!.setAttribute('href', `#${mailSymbol(item?.id)}`);
     const jamClock = station?.status === 'ready' && station.jamRemainingSeconds !== null
       ? ` · Jams in ${station.jamRemainingSeconds}s` : '';
-    const hint = station?.status === 'processing' ? ' · Click to finish timer · fires sorting.timer'
-      : station?.status === 'ready' ? ' · Click to jam timer · fires sorting.timer' : '';
+    const hint = station?.status === 'processing' ? ' · Click to finish timer · fires station.status'
+      : station?.status === 'ready' ? ' · Click to jam timer · fires station.status' : '';
     setText(group, 'title', `${stationSlots[i].label} · ${time}${item ? ` · ${item.name}` : ''}${jamClock}${hint}`);
     let progress = 0;
     if (station?.status === 'processing' && item) progress = 1 - station.remainingSeconds / item.process_s;
@@ -464,7 +464,7 @@ export function paintScene(
   });
 
   for (const event of recent) {
-    if (!effects || event.name !== 'postoffice.customer' || !['left', 'dispatched'].includes(String(event.data.kind))) continue;
+    if (!effects || event.name !== 'customer.status' || !['left', 'dispatched'].includes(String(event.data.kind))) continue;
     const customer = event.data.customer as Customer | undefined;
     const previousDock = knownDocks.get(String(event.data.customer_id));
     const dock = previousDock ?? (customer ? preferredDocks.indexOf(customerArchetype(customer)) : undefined);
@@ -504,7 +504,7 @@ export function paintScene(
   };
   for (const event of [...recent].reverse()) {
     const kind = event.data.kind;
-    if (event.name === 'street.happening') {
+    if (event.name === 'office.incident') {
       switch (kind) {
         case 'goose': animate('.goose-art', 'in-motion', 2600); break;
         case 'rush':
@@ -522,7 +522,7 @@ export function paintScene(
         case 'moths': pop('BZZZ!', [877, 337], '#a6f5ff'); break;
         case 'fresh_shift': pop('FRESH SHIFT!', [473, 172], '#a6f5ff'); break;
       }
-    } else if (event.name === 'sorting.timer') {
+    } else if (event.name === 'station.status') {
       const station = stationSlots.find(slot => slot.id === event.data.station);
       if (!station) continue;
       const mark = [station.x, station.y + station.pillY - 13];
@@ -562,7 +562,7 @@ export function paintScene(
 
   pushed.slice(0, 12).reverse().forEach((event, index) => {
     const station = stationSlots.find(slot => slot.id === event.data.station);
-    const start = event.name === 'street.happening' ? [806, 165]
+    const start = event.name === 'office.incident' ? [806, 165]
       : station ? [station.x, station.y + station.pillY] : [customerX(event), 472];
     effects?.fly('packet', start, helmetSide, {
       delay: index * 75,

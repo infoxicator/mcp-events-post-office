@@ -28,7 +28,7 @@ let office: Awaited<ReturnType<typeof startOffice>>;
 let id = 0;
 beforeAll(async () => {
   const now = Date.now();
-  office = await startOffice({ port: 0, production: true, allowLocalWebhooks: true, now: () => now });
+  office = await startOffice({ port: 0, production: true, allowLocalWebhooks: true, now: () => now, offlineDelayMs: 300 });
 });
 afterAll(async () => { await office?.close(); });
 
@@ -97,44 +97,65 @@ async function playCore(room: string, verifyGuards = false) {
   await quest(room, { action: 'select', mission: 'm2' });
 
   if (verifyGuards) {
-    const error = await rpc('events/poll', { name: 'postoffice.customer' });
+    const error = await rpc('events/poll', { name: 'customer.status' });
     expect(error.error?.code).toBe(-32024);
     const view = await state(room);
     expect(view.quest.guardFeedback).toMatchObject({ title: 'Check the room filter', message: expect.stringContaining('pm.collectionVariables') });
     expect(view.wireLog).toContainEqual(expect.objectContaining({ cursor: view.quest.guardFeedback?.wireCursor, method: 'events/poll result' }));
     await quest(room, { action: 'dismiss-feedback', id: view.quest.guardFeedback!.id });
     expect((await state(room)).quest.guardFeedback).toBeNull();
-    const unresolved = await rpc('events/poll', { name: 'postoffice.customer', arguments: { room: '{{office_filter_room}}' } });
+    const unresolved = await rpc('events/poll', { name: 'customer.status', arguments: { room: '{{office_filter_room}}' } });
     expect(unresolved.error?.code).toBe(-32602);
     expect((await state(room)).quest.guardFeedback?.title).toBe('Check the room filter');
   }
 
   const controller = new AbortController();
   try {
-    const customerEvents = await openPush('postoffice.customer', filter, controller);
+    const customerEvents = await openPush('customer.status', filter, controller);
     expect(step(await state(room), 'm2', 'arrived')).toBe(false);
+    await action(room, 'trigger', { event: 'customer.status', kind: 'arrived' });
+    const stranger = (await customerEvents()).params?.data;
+    expect(stranger).toMatchObject({ kind: 'arrived' });
+    expect(stranger?.name).not.toBe('Cooper');
+    expect(step(await state(room), 'm2', 'arrived')).toBe(false);
+    // Send the stranger away so Cooper is the only one waiting for a postcard in Mission 3.
+    await action(room, 'trigger', { event: 'customer.status', kind: 'left' });
+    expect((await customerEvents()).params?.data).toMatchObject({ kind: 'left', customer_id: stranger?.customer_id });
     const seated = await quest(room, { action: 'drill', drill: 'summon-cooper' });
     const customer = seated.customers.find(entry => entry.name === 'Cooper')!;
     expect(customer).toMatchObject({ name: 'Cooper', item: 'postcard' });
     expect((await customerEvents()).params?.data).toMatchObject({ kind: 'arrived', customer_id: customer.id });
     expect((await state(room)).quest.activeMissionId).toBe('m3');
 
-    const timerEvents = await openPush('sorting.timer', filter, controller);
+    if (verifyGuards) {
+      // Push on station.status doesn't count in Mission 3; the guide asks for poll.
+      await openPush('station.status', filter, controller);
+      expect((await state(room)).quest.guardFeedback?.title).toBe('Mission 3 uses poll');
+      expect(step(await state(room), 'm3', 'poll')).toBe(false);
+    }
+    const pollTimer = (cursor?: string) => rpc('events/poll', { name: 'station.status', arguments: filter, ...(cursor && { cursor }) });
+    const firstPoll = await pollTimer();
+    expect(firstPoll.result?.events).toEqual([]);
+    expect(step(await state(room), 'm3', 'poll')).toBe(true);
     if (verifyGuards) {
       expect((await call(room, 'process', { item: '{{office_item}}' })).result?.isError).toBe(true);
-      expect((await state(room)).quest.guardFeedback?.message).toContain('Run look');
+      expect((await state(room)).quest.guardFeedback?.message).toContain('Check the counter');
       expect((await call(room, 'dispatch', { customer_id: customer.id })).result?.isError).toBe(true);
-      expect((await state(room)).quest.guardFeedback?.message).toContain('Response → Timeline');
+      expect((await state(room)).quest.guardFeedback?.message).toContain('{{office_order_customer_id}}');
     }
     expect((await call(room, 'process', { item: customer.item })).result?.isError).toBe(false);
     expect(step(await state(room), 'm3', 'ready')).toBe(false);
-    await action(room, 'trigger', { event: 'sorting.timer', kind: 'ready', station: 'scale' });
-    expect((await timerEvents()).params?.data).toMatchObject({ state: 'ready', station: 'scale', item: customer.item });
+    await action(room, 'trigger', { event: 'station.status', kind: 'ready', station: 'scale' });
+    // The ready step waits for a poll to return the event, not for the event itself.
+    expect(step(await state(room), 'm3', 'ready')).toBe(false);
+    const readyPoll = await pollTimer(firstPoll.result?.cursor);
+    expect(readyPoll.result?.events?.map(event => event.data)).toContainEqual({ state: 'ready', station: 'scale', item: customer.item, customer_id: customer.id });
+    expect(step(await state(room), 'm3', 'ready')).toBe(true);
     expect((await call(room, 'dispatch', { customer_id: customer.id })).result?.isError).toBe(false);
     expect((await state(room)).score.coins).toBeGreaterThan(0);
 
     await quest(room, { action: 'select', mission: 'm4' });
-    const street = verifyGuards ? await openPush('street.happening', filter, controller) : undefined;
+    const street = verifyGuards ? await openPush('office.incident', filter, controller) : undefined;
     const missed = street
       ? await quest(room, { action: 'drill', drill: 'goose-checkpoint' })
       : await action(room, 'happening', { type: 'goose' });
@@ -142,14 +163,14 @@ async function playCore(room: string, verifyGuards = false) {
     expect(checkpoint).toMatch(new RegExp(`^${missed.boot}:\\d+$`));
     if (street) expect((await street()).params?.data.kind).toBe('goose');
     if (verifyGuards) {
-      const channel = missed.subscriptions!.find(entry => entry.name === 'street.happening')!;
+      const channel = missed.subscriptions!.find(entry => entry.name === 'office.incident')!;
       for (const cursor of [undefined, channel.cursor, '{{office_cursor}}']) {
         const empty = await rpc('events/poll', { name: channel.name, arguments: filter, cursor });
         if (!cursor?.startsWith('{{')) expect(empty.result?.events).toEqual([]);
-        expect((await state(room)).quest.guardFeedback?.message).toContain('paste Copy Cursor literally');
+        expect((await state(room)).quest.guardFeedback?.message).toContain('Subscription options → cursor');
       }
     }
-    const replay = await rpc('events/poll', { name: 'street.happening', arguments: filter, cursor: checkpoint });
+    const replay = await rpc('events/poll', { name: 'office.incident', arguments: filter, cursor: checkpoint });
     expect(replay.result?.events).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ kind: 'goose' }) }));
     expect((await state(room)).quest.activeMissionId).toBe('m5');
 
@@ -162,7 +183,8 @@ async function playCore(room: string, verifyGuards = false) {
     await quest(room, { action: 'drill', drill: 'jam-drill' });
     expect((await customerEvents()).params?.data.kind).toBe('arrived');
     expect((await customerEvents()).params?.data.kind).toBe('grumbling');
-    expect((await timerEvents()).params?.data.state).toBe('jammed');
+    const jamPoll = await pollTimer(readyPoll.result?.cursor);
+    expect(jamPoll.result?.events?.map(event => event.data.state)).toContain('jammed');
     const view = (await call(room, 'look')).result?.structuredContent!;
     const grumbling = view.customers.find(entry => entry.mood === 'grumbling')!;
     const jammed = view.stations.find(entry => entry.status === 'jammed')!;
@@ -198,21 +220,41 @@ test('graduates through six missions and a verified signed webhook over real MCP
     const address = callback.address();
     if (!address || typeof address === 'string') throw new Error('Callback did not bind.');
     const subscription = await rpc('events/subscribe', {
-      name: 'street.happening', arguments: filter,
+      name: 'office.incident', arguments: filter,
       delivery: { mode: 'webhook', url: `http://127.0.0.1:${address.port}`, secret: 'whsec_' + key.toString('base64') },
     });
     expect(subscription.error).toBeUndefined();
     expect(step(await state(room), 'm6', 'subscribe')).toBe(true);
     expect(step(await state(room), 'm6', 'deliver')).toBe(false);
+    const webhookLog = async () => (await state(room)).quest.missions[5].webhookLog ?? [];
+    // The log shows the signed challenge exactly as sent, without the secret.
+    expect((await webhookLog())[0]).toMatchObject({
+      kind: 'verification', outcome: 'echoed', status: 200, attempt: 1,
+      headers: { 'webhook-id': expect.stringMatching(/^msg_verification_/), 'webhook-signature': expect.stringMatching(/^v1,/) },
+    });
+    expect(JSON.stringify(await webhookLog())).not.toContain(key.toString('base64'));
+
     await quest(room, { action: 'drill', drill: 'webhook-ping' });
+    await expect.poll(async () => step(await state(room), 'm6', 'deliver')).toBe(true);
+    expect((await webhookLog())[0]).toMatchObject({ kind: 'event', name: 'office.incident', outcome: 'delivered', status: 204 });
+
+    // Still sending MCP requests while the delayed event fires: it counts as connected, so only a hint.
+    await quest(room, { action: 'drill', drill: 'webhook-offline' });
+    expect((await state(room)).quest.missions[5].offlineFiresAt).toBeGreaterThan(Date.now());
+    const busy = Date.now() + 400;
+    while (Date.now() < busy) { await rpc('events/poll', { name: 'customer.status', arguments: filter }); await new Promise(resolve => setTimeout(resolve, 50)); }
+    await expect.poll(async () => (await state(room)).quest.guardFeedback?.title).toBe('Postman was still connected');
+    expect(step(await state(room), 'm6', 'offline')).toBe(false);
+
+    // Quiet this time, so the webhook is the only way the event can arrive.
+    await quest(room, { action: 'drill', drill: 'webhook-offline' });
+    await expect.poll(async () => step(await state(room), 'm6', 'offline'), { timeout: 3_000 }).toBe(true);
     await expect.poll(async () => (await state(room)).quest).toMatchObject({
       graduated: true, completedCount: 6, rank: 'Galactic Postmaster', bonusSkipped: false,
-      totals: { coins: expect.any(Number), pushed: expect.any(Number), polled: expect.any(Number), webhooked: 1 },
+      totals: { coins: expect.any(Number), pushed: expect.any(Number), polled: expect.any(Number), webhooked: 3 },
     });
-    expect(received).toEqual([
-      { data: { type: 'verification', challenge: expect.any(String) }, signed: true },
-      { data: expect.objectContaining({ name: 'street.happening', data: { kind: 'flicker', text: expect.any(String) } }), signed: true },
-    ]);
+    const flicker = { data: expect.objectContaining({ name: 'office.incident', data: { kind: 'flicker', text: expect.any(String) } }), signed: true };
+    expect(received).toEqual([{ data: { type: 'verification', challenge: expect.any(String) }, signed: true }, flicker, flicker, flicker]);
     const result = await state(room);
     expect(result.quest.totals.coins).toEqual(result.score.coins);
     expect(result.quest.missions[5].wireMethodHint?.method).toBe('webhook');
@@ -224,6 +266,9 @@ test('graduates through six missions and a verified signed webhook over real MCP
 test('supports skipping the bonus, reviewing a completed mission, and replaying with live connections', async () => {
   const room = 'quest-skip';
   const filter = await playCore(room);
+  // The dev shortcut is refused on a production server.
+  expect((await state(room)).quest.dev).toBe(false);
+  await quest(room, { action: 'dev-skip' }, 403);
   const skipped = await quest(room, { action: 'skip-bonus' });
   expect(skipped.quest).toMatchObject({ graduated: true, completedCount: 5, bonusSkipped: true, rank: 'Chaos Dispatcher' });
   expect(skipped.quest.missions[5].status).toBe('skipped');
@@ -231,7 +276,7 @@ test('supports skipping the bonus, reviewing a completed mission, and replaying 
 
   const controller = new AbortController();
   try {
-    const next = await openPush('postoffice.customer', filter, controller);
+    const next = await openPush('customer.status', filter, controller);
     const replay = await quest(room, { action: 'reset' });
     expect(replay.quest).toMatchObject({ completedCount: 0, activeMissionId: 'm1', selectedMissionId: 'm1', graduated: false });
     expect(replay.streams).toBe(1);
@@ -293,8 +338,12 @@ test('the copyable and documented script scopes room, customer, and jam variable
     office_customer_id: 'c2', office_item: 'postcard', office_jammed_station: 'press-1',
     office_endpoint: endpoint, office_subscription_key: 'test-key',
   });
+  // The order's owner comes from process, not from look, so a later look can't point dispatch at someone else.
+  execute('process', { structuredContent: { id: 'scale', status: 'processing', item: 'postcard', customerId: 'c1' } });
+  expect(Object.fromEntries(values)).toMatchObject({ office_order_station: 'scale', office_order_customer_id: 'c1', office_customer_id: 'c2' });
   execute('look', { structuredContent: { room, endpoint, event_filter, customers: [], stations: [] } });
   for (const key of ['office_customer_id', 'office_item', 'office_jammed_station']) expect(values.has(key)).toBe(false);
-  expect(tests).toHaveLength(3);
+  expect(Object.fromEntries(values)).toMatchObject({ office_order_station: 'scale', office_order_customer_id: 'c1' });
+  expect(tests).toHaveLength(4);
   expect(await readFile(new URL('../README.md', import.meta.url), 'utf8')).toContain(afterResponseScript);
 });

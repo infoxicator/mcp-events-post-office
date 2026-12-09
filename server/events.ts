@@ -26,23 +26,24 @@ export const subscribeInput = replayInput.extend({
 export const unsubscribeInput = base.extend({ delivery: z.object({ mode: z.literal('webhook').optional(), url: z.string().max(2048) }) });
 
 const eventDetails = {
-  'postoffice.customer': {
-    description: 'A customer arrives, becomes impatient, or leaves.',
+  'customer.status': {
+    description: 'A customer’s status changed: they arrived at the counter, are running out of patience, or left.',
     payload: {
       kind: { type: 'string', enum: ['arrived', 'grumbling', 'left'] },
       customer_id: { type: 'string' }, name: { type: 'string' }, item: { type: 'string' },
       patience_s: { type: 'integer' },
     },
   },
-  'sorting.timer': {
-    description: 'A sorting station has finished or jammed.',
+  'station.status': {
+    description: 'A sorting station’s status changed: its order is ready to hand over, or it jammed.',
     payload: {
-      station: { type: 'string' }, item: { type: 'string' },
+      station: { type: 'string', enum: ['scale', 'press-1', 'press-2', 'chute'] }, item: { type: 'string' },
       state: { type: 'string', enum: ['ready', 'jammed'] },
+      customer_id: { type: ['string', 'null'], description: 'The customer who ordered the item, if they are still waiting.' },
     },
   },
-  'street.happening': {
-    description: 'Something at the orbital counter interrupts the shift.',
+  'office.incident': {
+    description: 'Something disrupted the post office: a space goose, a mail rush, meteor rain, a power flicker, space moths, or the shift closing or restarting.',
     payload: { kind: { type: 'string' }, text: { type: 'string' } },
   },
 };
@@ -139,16 +140,16 @@ export class RoomEvents {
     const data = event.data;
     let payload: Record<string, unknown>;
     switch (event.name) {
-      case 'postoffice.customer': {
+      case 'customer.status': {
         const { kind, customer_id, name, item, patience_s, about } = data;
         payload = { kind, customer_id, name, item,
           ...(patience_s === undefined ? {} : { patience_s }), ...(about === undefined ? {} : { about }) };
         break;
       }
-      case 'sorting.timer':
-        payload = { station: data.station, item: data.item, state: data.kind };
+      case 'station.status':
+        payload = { station: data.station, item: data.item, state: data.kind, customer_id: data.customer_id ?? null };
         break;
-      case 'street.happening':
+      case 'office.incident':
         payload = { kind: data.kind, text: data.detail };
         break;
     }

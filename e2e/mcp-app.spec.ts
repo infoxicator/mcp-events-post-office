@@ -34,7 +34,7 @@ test('MCP App renders and works from a distinct sandbox origin', async ({ page, 
   const cooper = app.locator('.customer-slot').filter({ hasText: /Cooper/ });
   await expect(cooper.locator('.visitor-character')).toHaveAttribute('href', '#visitor-dog');
 
-  const channel = app.locator('[data-event-card="street.happening"]');
+  const channel = app.locator('[data-event-card="office.incident"]');
   await channel.locator('summary').click();
   await expect(channel.locator('[data-stat="pushed"]')).toHaveText(/[1-9]/);
   await expect(channel.locator('[data-stat="cursor"]')).not.toHaveText('—');
@@ -53,7 +53,7 @@ test('MCP App renders and works from a distinct sandbox origin', async ({ page, 
       },
     },
   });
-  expect((await (await rpc('events/poll', 'street.happening')).json()).result.events).toEqual([]);
+  expect((await (await rpc('events/poll', 'office.incident')).json()).result.events).toEqual([]);
   expect((await (await rpc('tools/call', 'clear', { station: 'missing' })).json()).result.isError).toBe(true);
   await app.getByRole('button', { name: 'Wire log' }).click();
   const quiet = app.getByRole('checkbox', { name: 'Heartbeats' });
@@ -67,9 +67,9 @@ test('MCP App renders and works from a distinct sandbox origin', async ({ page, 
   const errorRow = app.locator('.wire-row[data-error="true"]').filter({ hasText: /tools\/call result.*clear/ });
   await errorRow.locator('summary').click();
   await expect(errorRow.locator('pre')).toContainText('"isError": true');
-  const entry = app.locator('.wire-row').filter({ hasText: /notifications\/events\/event.*street\.happening/ }).first();
+  const entry = app.locator('.wire-row').filter({ hasText: /notifications\/events\/event.*office\.incident/ }).first();
   await entry.locator('summary').click();
-  await expect(entry.locator('pre')).toContainText('street.happening');
+  await expect(entry.locator('pre')).toContainText('office.incident');
 
   await app.getByRole('button', { name: 'Expand app' }).click();
   await expect(page.locator('body')).toHaveClass('fullscreen');
@@ -87,15 +87,14 @@ test('MCP Post Office shares a room between standalone visitors', async ({ page,
   await page.goto(url);
   await expect(page.getByRole('heading', { level: 1, name: 'Space Post Office' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'On the wire' })).toBeVisible();
-  await expect(page.getByRole('tab', { name: 'fast-agent' })).toBeVisible();
+  await page.getByRole('button', { name: 'Sandbox', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sandbox' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Connect' })).toBeHidden();
   await expect(page.getByRole('button', { name: 'Mail Shuttle' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Power Flicker' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Knock knock' })).toBeVisible();
-  await page.getByRole('tab', { name: 'Python' }).click();
-  await expect(page.getByRole('tabpanel', { name: 'Python' })).toContainText('uv run clerk.py');
-  const download = page.waitForEvent('download');
-  await page.getByRole('link', { name: 'download clerk.py' }).click();
-  expect((await download).suggestedFilename()).toBe('clerk.py');
+  // The Python clerk is no longer linked from the app, but the server still serves it for the README.
+  expect((await page.request.get(appUrl + '/clerk.py')).ok()).toBe(true);
 
   const guest = await browser.newPage();
   try {
@@ -141,13 +140,13 @@ test('MCP Wire log clears stale traffic when a room comes back with a new boot',
   const base = `${testInfo.config.metadata.appUrl}/r/`;
   const roomUrl = base + room;
   await page.goto(roomUrl);
-  const customer = page.locator('[data-event-card="postoffice.customer"]');
+  const customer = page.locator('[data-event-card="customer.status"]');
   await customer.locator('summary').click();
   await customer.getByRole('button', { name: 'Arrived' }).click();
   await page.getByRole('button', { name: 'Wire log' }).click();
-  await expect(page.locator('.wire-row')).toContainText('postoffice.customer · arrived');
+  await expect(page.locator('.wire-row')).toContainText('customer.status · arrived');
 
-  const restored = await request.post(base + room + '-restored/trigger', { data: { event: 'street.happening', kind: 'moths' } });
+  const restored = await request.post(base + room + '-restored/trigger', { data: { event: 'office.incident', kind: 'moths' } });
   expect(restored.ok()).toBe(true);
   let starting = true;
   await page.route(roomUrl + '/**', async route => {
@@ -164,7 +163,7 @@ test('MCP Wire log clears stale traffic when a room comes back with a new boot',
   await expect(page.locator('[data-room-status]')).toHaveText('Reconnecting…');
   await expect(page.locator('[data-room-status]')).toHaveText('STANDBY');
   await expect(page.locator('.wire-row')).toHaveCount(1);
-  await expect(page.locator('.wire-row')).toContainText('street.happening · moths');
+  await expect(page.locator('.wire-row')).toContainText('office.incident · moths');
   await expect(page.locator('[data-wire-count]')).toHaveText('1');
   await expect(customer.getByRole('button', { name: 'Arrived' })).toBeEnabled();
 });
@@ -209,7 +208,7 @@ test('MCP event cards drive live webhook traffic and scene feedback in the sandb
     await expect(bubble('KNOCK KNOCK')).toBeVisible();
     await expect(bell).toHaveClass(/in-motion/);
 
-    for (const name of ['postoffice.customer', 'sorting.timer']) {
+    for (const name of ['customer.status', 'station.status']) {
       const { result } = await rpc('events/subscribe', { name, delivery: { mode: 'webhook', url, secret } });
       expect(result.id).toBeTruthy();
     }
@@ -218,12 +217,12 @@ test('MCP event cards drive live webhook traffic and scene feedback in the sandb
     const wireLog = app.getByRole('button', { name: 'Wire log' });
     const incrementalLog = (url: string) => url.startsWith(roomUrl + '/log?') && Number(new URL(url).searchParams.get('cursor')) > 0;
     await wireLog.click();
-    await expect(app.locator('.wire-row').filter({ hasText: /events\/subscribe result.*sorting\.timer/ })).toBeVisible();
+    await expect(app.locator('.wire-row').filter({ hasText: /events\/subscribe result.*station\.status/ })).toBeVisible();
     const caughtUp = await page.waitForRequest(req => incrementalLog(req.url()));
     await page.waitForRequest(req => req.url() === caughtUp.url());
     const count = Number(await app.locator('[data-wire-count]').textContent());
 
-    const customer = app.locator('[data-event-card="postoffice.customer"]');
+    const customer = app.locator('[data-event-card="customer.status"]');
     await customer.locator('summary').click();
     await expect(customer.getByText('A customer arrives, grumbles as patience drops, or leaves.')).toBeVisible();
     await expect(customer.getByLabel('Example payload')).toContainText('"kind": "arrived"');
@@ -232,13 +231,13 @@ test('MCP event cards drive live webhook traffic and scene feedback in the sandb
     await expect(app.locator('.flight-layer [data-flight="packet"]').first()).toBeVisible();
     await expect(bubble('!').first()).toBeVisible();
     await expect(customer.locator('[data-stat="pushed"]')).toHaveText(/[1-9]/);
-    await expect(app.locator('.wire-row').filter({ hasText: /webhook.*postoffice\.customer · delivered/ }).first()).toBeVisible();
+    await expect(app.locator('.wire-row').filter({ hasText: /webhook.*customer\.status · delivered/ }).first()).toBeVisible();
     expect(Number(await app.locator('[data-wire-count]').textContent())).toBeGreaterThan(count);
     await expect(wireLog).toHaveAttribute('aria-expanded', 'true');
 
     await tool('process', { item: 'postcard' });
     await expect(bubble('SCAN!')).toBeVisible();
-    const timer = app.locator('[data-event-card="sorting.timer"]');
+    const timer = app.locator('[data-event-card="station.status"]');
     await timer.locator('summary').click();
     await expect(timer.getByText(/station finishes sorting after 8–30 seconds/)).toBeVisible();
     await expect(timer.getByLabel('Example payload')).toContainText('"state": "ready"');
@@ -266,10 +265,10 @@ test('MCP event cards drive live webhook traffic and scene feedback in the sandb
     await expect(app.locator('.flight-layer [data-flight="parcel"]')).toBeVisible();
     await expect(bubble('CLINK!')).toBeVisible();
 
-    for (const name of ['postoffice.customer', 'sorting.timer']) {
+    for (const name of ['customer.status', 'station.status']) {
       expect((await rpc('events/unsubscribe', { name, delivery: { mode: 'webhook', url } })).result).toEqual({});
     }
-    await expect(app.locator('.wire-row').filter({ hasText: /events\/unsubscribe result.*sorting\.timer/ })).toBeVisible();
+    await expect(app.locator('.wire-row').filter({ hasText: /events\/unsubscribe result.*station\.status/ })).toBeVisible();
     await expect(app.getByText('Office unavailable', { exact: true })).toHaveCount(0);
   } finally {
     await new Promise<void>(resolve => callback.close(() => resolve()));
