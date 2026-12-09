@@ -18,5 +18,6 @@ Connect an MCP client (Postman, ChatGPT, Claude) to `<public URL>/mcp`, call `op
 ## Limitations
 - Run one replica. Rooms, streams and webhook subscriptions live in process memory and aren't shared across replicas.
 - State resets on every restart or redeploy.
+- Push streams (`events/stream`) end after 120 seconds, the platform's request limit. Clients reconnect with their last cursor to resume, or use polling or webhooks.
 - No authentication. The MCP port is public by design, as on the Vercel deployment.
 - Webhook receivers must be public URLs; private and loopback addresses are refused.

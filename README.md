@@ -286,7 +286,7 @@ npm run demo:mcp     # Build + local dual-origin MCP App host at http://127.0.0.
 
 For production builds (`npm run build && npm start`), set `HOST` and `PORT` as needed. Behind a reverse proxy, forward `X-Forwarded-Proto` and `X-Forwarded-Host` (or set `POST_OFFICE_ORIGIN`) so widget links and CSP headers match your public HTTPS origin. Rooms live in memory and reset on container restart.
 
-On [Astropods](https://docs.astropods.com), `astropods.yml` and `Dockerfile` run the same server on a public, non-frontend port named `mcp`. The server picks up its origin from `ASTRO_EXT_URL_MCP`. Run `ast project start` locally, or `ast deploy` to host it.
+On [Astropods](https://docs.astropods.com), `astropods.yml` and `Dockerfile` run the same server on a public, non-frontend port named `mcp`. The server picks up its origin from `ASTRO_EXT_URL_MCP`. Run `ast project start` locally, or `ast deploy` to host it. Point MCP clients at `<public URL>/mcp`; the bare host serves the web page, which SSE clients reject with `Invalid content type, expected "text/event-stream"`. Astropods caps a request at 120 seconds, so `events/stream` push streams drop every two minutes. Clients must reconnect with their last cursor, as `clerk.py` does, or use polling or webhooks instead.
 
 ```sh
 npm run build        # Typecheck + standalone, single-file MCP App, and MCP Host bundles
