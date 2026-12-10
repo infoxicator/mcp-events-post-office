@@ -79,6 +79,44 @@ const activityLabels: Record<string, string> = {
 };
 type Action = 'stand-in' | 'bell' | 'happening' | 'reset' | 'trigger' | 'quest';
 
+const mcpUrlBox = (url: string) => `<div class="connection-box">
+  <code tabindex="0" title="${escapeHtml(url)}">${escapeHtml(url)}</code>
+  <button class="icon-button" type="button" data-copy="postman" aria-label="Copy MCP URL" title="Copy MCP URL">${icon('copy', 15)}</button>
+</div>`;
+
+const scriptActions = `<div class="connect-quest-actions">
+  <button class="button" type="button" data-copy="script">${icon('copy', 13)}Copy After response script</button>
+  <details class="connect-script"><summary>View script</summary><pre tabindex="0">${escapeHtml(afterResponseScript)}</pre></details>
+</div>`;
+
+/** Inside an MCP host (Postman's Response → Preview) the player is already connected. */
+function embeddedConnectMarkup(connections: { postman: string }) {
+  return `<p>Started from the Space Post Office collection? You’re connected and ready to play.</p>
+  <details class="connect-setup">
+  <summary>Set up the request yourself</summary>
+  <ol aria-label="Set up the game in Postman">
+    <li><b>Create the request.</b> In Postman, click <b>New → MCP</b>, choose <b>HTTP</b>, and paste this URL. Save the request to a collection.${mcpUrlBox(connections.postman)}</li>
+    <li><b>Add the script.</b> Paste the starter script into <b>Scripts → After response</b>. It saves the room details as collection variables that the missions use.${scriptActions}</li>
+    <li><b>Start the game.</b> Click <b>Connect</b>. In <b>Message → Tools</b>, open the <b>Start a post office shift</b> tool, leave <code>room</code> empty, and click <b>Run</b>. To come back to the same room later, run it with <code>room</code> = <code>{{office_room}}</code>; leaving it empty starts a new room. The counter opens in <b>Response → Preview</b>, ready for Mission 1.</li>
+  </ol>
+  </details>`;
+}
+
+/** On the hosted web page the visitor hasn't connected anything yet, so lead with the endpoint and join this room. */
+function hostedConnectMarkup(room: string, connections: { postman: string }) {
+  const roomCode = `<code>${escapeHtml(room)}</code><button class="icon-button connect-room-copy" type="button" data-copy="code" aria-label="Copy room code" title="Copy room code">${icon('copy', 13)}</button>`;
+  return `<p>Play the quest from Postman or any MCP client. This server’s MCP endpoint:</p>
+  ${mcpUrlBox(connections.postman)}
+  <p class="connect-heading"><b>Play in Postman, step by step</b></p>
+  <ol aria-label="Set up the game in Postman">
+    <li><b>Create a new MCP request.</b> In Postman, click <b>New → MCP</b>, choose <b>HTTP</b>, and paste the URL above.</li>
+    <li><b>Add the script.</b> Open <b>Scripts → After response</b> and paste the starter script. It saves the room details as collection variables that the missions use.${scriptActions}</li>
+    <li><b>Save it to a collection.</b> Click <b>Save</b> and pick a collection, or create one such as <i>Space Post Office</i>. The script stores its variables there, so the request must live in a collection.</li>
+    <li><b>Run it.</b> Click <b>Connect</b>. In <b>Message → Tools</b>, open <b>Start a post office shift</b>, set <code>room</code> = ${roomCode}, and click <b>Run</b>. The counter opens in <b>Response → Preview</b>, and the missions on this page tick off as your MCP traffic arrives. Leave <code>room</code> empty to start a fresh room instead.</li>
+  </ol>
+  <p class="connect-other">Using ChatGPT, Claude, or another MCP client? Add the URL above as a remote HTTP server, then call <b>Start a post office shift</b> (<code>open_post_office</code>) with the same room code.</p>`;
+}
+
 function markup(options: PostOfficeOptions, roomUrl: string, connections: { postman: string }) {
   const home = escapeHtml(new URL('/', options.origin).href);
   return `<header class="masthead">
@@ -135,27 +173,7 @@ function markup(options: PostOfficeOptions, roomUrl: string, connections: { post
 
       <section class="side-panel connect-panel" aria-labelledby="connect-title">
         <header class="panel-top"><h2 id="connect-title">Connect</h2></header>
-        <div class="connect-quest">
-        <p>Started from the Space Post Office collection? You’re connected and ready to play.</p>
-        <details class="connect-setup">
-        <summary>Set up the request yourself</summary>
-        <ol aria-label="Set up the game in Postman">
-          <li><b>Create the request.</b> In Postman, click <b>New → MCP</b>, choose <b>HTTP</b>, and paste this URL. Save the request to a collection.
-            <div class="connection-box">
-              <code tabindex="0" title="${escapeHtml(connections.postman)}">${escapeHtml(connections.postman)}</code>
-              <button class="icon-button" type="button" data-copy="postman" aria-label="Copy MCP URL" title="Copy MCP URL">${icon('copy', 15)}</button>
-            </div>
-          </li>
-          <li><b>Add the script.</b> Paste the starter script into <b>Scripts → After response</b>. It saves the room details as collection variables that the missions use.
-            <div class="connect-quest-actions">
-              <button class="button" type="button" data-copy="script">${icon('copy', 13)}Copy After response script</button>
-              <details class="connect-script"><summary>View script</summary><pre tabindex="0">${escapeHtml(afterResponseScript)}</pre></details>
-            </div>
-          </li>
-          <li><b>Start the game.</b> Click <b>Connect</b>. In <b>Message → Tools</b>, open the <b>Start a post office shift</b> tool, leave <code>room</code> empty, and click <b>Run</b>. To come back to the same room later, run it with <code>room</code> = <code>{{office_room}}</code>; leaving it empty starts a new room. The counter opens in <b>Response → Preview</b>, ready for Mission 1.</li>
-        </ol>
-        </details>
-        </div>
+        <div class="connect-quest">${options.embedded ? embeddedConnectMarkup(connections) : hostedConnectMarkup(options.room, connections)}</div>
       </section>
     </aside>
 
@@ -246,7 +264,7 @@ export function mountPostOffice(root: HTMLElement, options: PostOfficeOptions): 
   const displayButton = root.querySelector<HTMLButtonElement>('[data-display]');
   const toast = get('[data-toast]');
   const lifetime = new AbortController();
-  const clientCopies = { room: roomUrl, endpoint, script: afterResponseScript, ...connections };
+  const clientCopies = { room: roomUrl, code: options.room, endpoint, script: afterResponseScript, ...connections };
   const feedItems = new Map<number, HTMLLIElement>();
   let snapshot: OfficeSnapshot | undefined;
   let eventCursor = 0;

@@ -382,7 +382,10 @@ code, pre, time { font-family: var(--mono); font-variant-numeric: tabular-nums; 
 .connect-quest > p { margin: 0 0 6px; }
 .connect-setup > summary { cursor: pointer; color: var(--slate); font-size: 12px; }
 .connect-setup > summary:hover { color: var(--text); }
-.connect-setup ol { display: grid; gap: 10px; margin: 8px 0 0; padding-left: 1.4em; }
+.connect-quest ol { display: grid; gap: 10px; margin: 8px 0 0; padding-left: 1.4em; }
+.connect-quest > .connect-heading { margin: 12px 0 0; }
+.connect-quest > .connect-other { margin: 10px 0 0; color: var(--slate); }
+.connect-room-copy { display: inline-flex; vertical-align: middle; width: 22px; height: 22px; margin-left: 2px; }
 .sandbox-panel { display: none; }
 .is-sandbox .sandbox-panel { display: block; }
 .sandbox-panel p, .sandbox-panel ul { margin: 0 0 8px; color: #c6d1e1; font-size: 12px; line-height: 1.45; }

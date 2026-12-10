@@ -4,8 +4,8 @@ An interactive **MCP Events** test server and **MCP App**, set behind an orbital
 
 Customers — including **Cooper** — float up to the docking pads with postcards, parcels, Webhook Zap-Grams, and Rocket Capsules. Behind the counter sits a **Postmanaut** clerk: any AI agent (or scripted client) that subscribes to MCP Events, wakes up when something happens, and works the counter through MCP tools.
 
-- **Live app:** [mcp-events-post-office.vercel.app](https://mcp-events-post-office.vercel.app)
-- **MCP endpoint:** `https://mcp-events-post-office.vercel.app/mcp`
+- **Live app:** [mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai](https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai)
+- **MCP endpoint:** `https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai/mcp`
 
 ![Postman Space Post Office during a live three-stream shift with Postmanaut, Cooper, active sorting timers, and Star Coins](docs/screenshots/hero-space-post-office.png)
 
@@ -15,7 +15,7 @@ Inspired by the [MCP Events Test Kitchen](https://huggingface.co/spaces/olaservo
 
 ## Try it in 10 seconds
 
-1. Open [mcp-events-post-office.vercel.app](https://mcp-events-post-office.vercel.app) — you'll land in a fresh shareable room (for example, `orbit-parcel-76`).
+1. Open [mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai](https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai) — you'll land in a fresh shareable room (for example, `orbit-parcel-76`).
 2. Click **Launch Stand-in** to put a built-in scripted clerk on duty over real MCP push streams for five minutes.
 3. Click **Ring Bell**, **Mail Shuttle**, **Space Goose**, **Meteor Rain**, or **Power Flicker** — then expand **Wire log** at the bottom to watch real `events/stream`, `notifications/events/event`, and `tools/call` frames fly past.
 
@@ -23,7 +23,7 @@ Inspired by the [MCP Events Test Kitchen](https://huggingface.co/spaces/olaservo
 
 ## Play the Postman Workbench Quest
 
-Use one **MCP Request** tab for the counter app, scripts, and all three event delivery modes. The quest assumes you start from a collection with a saved **Space Post Office** MCP request: **HTTP**, the root endpoint `https://mcp-events-post-office.vercel.app/mcp` (or `http://127.0.0.1:5277/mcp` locally), and the starter script below in **Scripts → After response**.
+Use one **MCP Request** tab for the counter app, scripts, and all three event delivery modes. The quest assumes you start from a collection with a saved **Space Post Office** MCP request: **HTTP**, the root endpoint `https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai/mcp` (or `http://127.0.0.1:5277/mcp` locally), and the starter script below in **Scripts → After response**.
 
 1. Open the request and click **Connect**.
 2. In **Message → Tools**, open the **Start a post office shift** tool, leave `room` empty, and click **Run**. To return to the same room later, run it with `room` = `{{office_room}}`; leaving it empty starts a new room.
@@ -237,21 +237,21 @@ Open [http://127.0.0.1:5278](http://127.0.0.1:5278) (or append `?room=orbit-parc
 You can move all three ports with `PORT`, override the host port with `MCP_HOST_PORT`, or point the local host at a remote deployment:
 
 ```sh
-MCP_SERVER_URL=https://mcp-events-post-office.vercel.app/mcp npm run mcp:host
+MCP_SERVER_URL=https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai/mcp npm run mcp:host
 ```
 
 ---
 
 ## Connect a clerk (MCP clients)
 
-Every room exposes a scoped MCP endpoint (`/r/<room>/mcp`) as well as the root `/mcp` endpoint for MCP Apps hosts. Copy the ready-made command for your room from the **Connect** card in the sidebar:
+Every room exposes a scoped MCP endpoint (`/r/<room>/mcp`) as well as the root `/mcp` endpoint for MCP Apps hosts. The **Connect** card on the web page shows the root endpoint and the room code to pass to **Start a post office shift**, so your client joins the room you're watching:
 
-- **ChatGPT Work (MCP App + Signed Webhooks):** Connect `https://mcp-events-post-office.vercel.app/mcp`. Ask ChatGPT to call `open_post_office`, subscribe to `customer.status`, `station.status`, and `office.incident` using the exact `event_filter` returned by the tool, and work the counter with `look`, `process`, `dispatch`, `clear`, and `say`.
+- **ChatGPT Work (MCP App + Signed Webhooks):** Connect `https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai/mcp`. Ask ChatGPT to call `open_post_office`, subscribe to `customer.status`, `station.status`, and `office.incident` using the exact `event_filter` returned by the tool, and work the counter with `look`, `process`, `dispatch`, `clear`, and `say`.
 - **fast-agent (SEP-3415 Push / Poll):** Connect the room URL `/r/<room>/mcp` with `protocol_mode: modern`, then subscribe to `customer.status`, `station.status`, and `office.incident` via `/events subscribe`. ([fast-agent MCP Events docs](https://fast-agent.ai/mcp/events/))
 - **OpenCode (Push Automations):** Run `opencode mcp add postoffice --url <room-mcp-url>` and create a push automation for each of the three events. ([OpenCode MCP docs](https://opencode.ai/docs/mcp-servers/#setup))
 - **Python stand-in (`clerk.py`):** Zero-dependency script speaking raw MCP `2026-07-28` over HTTP. Download it from `/clerk.py` or run it from this repo:
   ```sh
-  uv run public/clerk.py https://mcp-events-post-office.vercel.app/r/<room>/mcp
+  uv run public/clerk.py https://mcp-events-post-office-6d556c9a1a0c0581.agents.public.postman.astropods.ai/r/<room>/mcp
   # Add --poll to test cursor-based polling instead of SSE push streams
   ```
 

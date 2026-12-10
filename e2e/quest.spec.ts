@@ -39,11 +39,20 @@ test('MCP Workbench Quest opens standalone, copies setup, switches modes, and su
   await captureClipboard(page);
   await page.goto(appUrl + '/r/' + room);
   await expect(page.getByRole('heading', { name: 'Workbench Quest' })).toBeVisible();
-  await expect(page.getByText('Started from the Space Post Office collection?')).toBeVisible();
+  // The hosted page leads with this server's own endpoint and the room the visitor is looking at.
+  const connect = page.getByRole('region', { name: 'Connect' });
+  await expect(connect.locator('.connection-box code')).toHaveText(appUrl + '/mcp');
+  await expect(page.getByText('Set up the request yourself', { exact: true })).toHaveCount(0);
   const setup = page.getByRole('list', { name: 'Set up the game in Postman' });
-  await expect(setup).toBeHidden();
-  await page.getByText('Set up the request yourself', { exact: true }).click();
-  await expect(setup).toContainText(appUrl + '/mcp');
+  await expect(setup).toBeVisible();
+  await expect(setup.locator(':scope > li > b:first-child')).toHaveText([
+    'Create a new MCP request.', 'Add the script.', 'Save it to a collection.', 'Run it.',
+  ]);
+  await expect(setup).toContainText('room = ' + room);
+  await connect.getByRole('button', { name: 'Copy MCP URL' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-quest-clipboard', appUrl + '/mcp');
+  await setup.getByRole('button', { name: 'Copy room code' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-quest-clipboard', room);
   await setup.getByText('View script', { exact: true }).click();
   await expect(setup.locator('pre')).toContainText('pm.collectionVariables');
   await page.getByRole('button', { name: 'Copy After response script' }).click();
